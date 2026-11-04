@@ -39,15 +39,34 @@ static constexpr u32 COCO3_NTSC_OSC = (28.636363_MHz_XTAL / 32).value() * 32; //
 
 void coco3_state::coco3_mem(address_map &map)
 {
-	map(0x0000, 0x1fff).bankr("rbank0").bankw("wbank0");
-	map(0x2000, 0x3fff).bankr("rbank1").bankw("wbank1");
-	map(0x4000, 0x5fff).bankr("rbank2").bankw("wbank2");
-	map(0x6000, 0x7fff).bankr("rbank3").bankw("wbank3");
-	map(0x8000, 0x9fff).bankr("rbank4").bankw("wbank4");
-	map(0xa000, 0xbfff).bankr("rbank5").bankw("wbank5");
-	map(0xc000, 0xdfff).bankr("rbank6").bankw("wbank6");
-	map(0xe000, 0xfdff).bankr("rbank7").bankw("wbank7");
-	map(0xfe00, 0xfeff).bankr("rbank8").bankw("wbank8");
+	// each page maps banked memory, or sends reads to a dynamic cartridge
+	map(0x0000, 0x1fff).view(m_page_views[0]);
+	m_page_views[0][0](0x0000, 0x1fff).bankr("rbank0").bankw("wbank0");
+	m_page_views[0][1](0x0000, 0x1fff).r(m_gime, FUNC(gime_device::cart_r<0>)).bankw("wbank0");
+	map(0x2000, 0x3fff).view(m_page_views[1]);
+	m_page_views[1][0](0x2000, 0x3fff).bankr("rbank1").bankw("wbank1");
+	m_page_views[1][1](0x2000, 0x3fff).r(m_gime, FUNC(gime_device::cart_r<1>)).bankw("wbank1");
+	map(0x4000, 0x5fff).view(m_page_views[2]);
+	m_page_views[2][0](0x4000, 0x5fff).bankr("rbank2").bankw("wbank2");
+	m_page_views[2][1](0x4000, 0x5fff).r(m_gime, FUNC(gime_device::cart_r<2>)).bankw("wbank2");
+	map(0x6000, 0x7fff).view(m_page_views[3]);
+	m_page_views[3][0](0x6000, 0x7fff).bankr("rbank3").bankw("wbank3");
+	m_page_views[3][1](0x6000, 0x7fff).r(m_gime, FUNC(gime_device::cart_r<3>)).bankw("wbank3");
+	map(0x8000, 0x9fff).view(m_page_views[4]);
+	m_page_views[4][0](0x8000, 0x9fff).bankr("rbank4").bankw("wbank4");
+	m_page_views[4][1](0x8000, 0x9fff).r(m_gime, FUNC(gime_device::cart_r<4>)).bankw("wbank4");
+	map(0xa000, 0xbfff).view(m_page_views[5]);
+	m_page_views[5][0](0xa000, 0xbfff).bankr("rbank5").bankw("wbank5");
+	m_page_views[5][1](0xa000, 0xbfff).r(m_gime, FUNC(gime_device::cart_r<5>)).bankw("wbank5");
+	map(0xc000, 0xdfff).view(m_page_views[6]);
+	m_page_views[6][0](0xc000, 0xdfff).bankr("rbank6").bankw("wbank6");
+	m_page_views[6][1](0xc000, 0xdfff).r(m_gime, FUNC(gime_device::cart_r<6>)).bankw("wbank6");
+	map(0xe000, 0xfdff).view(m_page_views[7]);
+	m_page_views[7][0](0xe000, 0xfdff).bankr("rbank7").bankw("wbank7");
+	m_page_views[7][1](0xe000, 0xfdff).r(m_gime, FUNC(gime_device::cart_r<7>)).bankw("wbank7");
+	map(0xfe00, 0xfeff).view(m_page_views[8]);
+	m_page_views[8][0](0xfe00, 0xfeff).bankr("rbank8").bankw("wbank8");
+	m_page_views[8][1](0xfe00, 0xfeff).r(m_gime, FUNC(gime_device::cart_r<8>)).bankw("wbank8");
 	map(0xff00, 0xff0f).rw(m_pia_0, FUNC(pia6821_device::read), FUNC(pia6821_device::write));
 	map(0xff20, 0xff2f).r(m_pia_1, FUNC(pia6821_device::read)).w(FUNC(coco3_state::ff20_write));
 	map(0xff40, 0xff5f).rw(FUNC(coco3_state::ff40_read), FUNC(coco3_state::ff40_write));
@@ -60,6 +79,19 @@ void coco3_state::coco3_mem(address_map &map)
 	//
 	// http://lost.l-w.ca/0x05/coco3-and-interrupt-vectors/
 	map(0xffe0, 0xffff).rom().region(MAINCPU_TAG, 0x7fe0);
+}
+
+
+
+//-------------------------------------------------
+//  cart_page_w - select whether a page reads its
+//  banks or a dynamic cartridge
+//-------------------------------------------------
+
+void coco3_state::cart_page_w(offs_t offset, u8 data)
+{
+	if (m_page_views[offset].entry() != data)
+		m_page_views[offset].select(data);
 }
 
 
@@ -408,6 +440,7 @@ void coco3_state::coco3(machine_config &config)
 	m_gime->irq_wr_callback().set(m_irqs, FUNC(input_merger_device::in_w<2>));
 	m_gime->firq_wr_callback().set(m_firqs, FUNC(input_merger_device::in_w<2>));
 	m_gime->floating_bus_rd_callback().set(FUNC(coco3_state::floating_bus_r));
+	m_gime->cart_page_wr_callback().set(FUNC(coco3_state::cart_page_w));
 
 	PIA6821(config, m_pia_0);
 	m_pia_0->writepa_handler().set(FUNC(coco_state::pia0_pa_w));
@@ -497,6 +530,7 @@ void coco3_state::coco3p(machine_config &config)
 	m_gime->irq_wr_callback().set(m_irqs, FUNC(input_merger_device::in_w<2>));
 	m_gime->firq_wr_callback().set(m_firqs, FUNC(input_merger_device::in_w<2>));
 	m_gime->floating_bus_rd_callback().set(FUNC(coco3_state::floating_bus_r));
+	m_gime->cart_page_wr_callback().set(FUNC(coco3_state::cart_page_w));
 }
 
 void coco3_state::coco3h(machine_config &config)
