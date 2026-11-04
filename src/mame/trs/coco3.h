@@ -28,6 +28,10 @@ public:
 	coco3_state(const machine_config &mconfig, device_type type, const char *tag)
 		: coco_state(mconfig, type, tag)
 		, m_gime(*this, "gime")
+		, m_page_views{
+				{ *this, "page0" }, { *this, "page1" }, { *this, "page2" },
+				{ *this, "page3" }, { *this, "page4" }, { *this, "page5" },
+				{ *this, "page6" }, { *this, "page7" }, { *this, "page8" } }
 		, m_screen_config(*this, "screen_config")
 		, m_ratmouse_r(*this, "ratmouse_r")
 		, m_ratmouse_l(*this, "ratmouse_l")
@@ -65,7 +69,10 @@ protected:
 	void bind_rat_mouse(quadmouse_device &quad, int port_index);
 
 private:
+	void cart_page_w(offs_t offset, u8 data);
+
 	required_device<gime_device> m_gime;
+	memory_view m_page_views[9];
 	required_ioport m_screen_config;
 	required_device<quadmouse_device> m_ratmouse_r;
 	required_device<quadmouse_device> m_ratmouse_l;

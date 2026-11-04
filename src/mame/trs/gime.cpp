@@ -159,6 +159,7 @@ gime_device::gime_device(const machine_config &mconfig, device_type type, const 
 	, m_write_irq(*this)
 	, m_write_firq(*this)
 	, m_read_floating_bus(*this, 0)
+	, m_write_cart_page(*this)
 	, m_maincpu(*this, finder_base::DUMMY_TAG)
 	, m_ram(*this, finder_base::DUMMY_TAG)
 	, m_cart_device(*this, finder_base::DUMMY_TAG)
@@ -228,6 +229,7 @@ void gime_device::device_start()
 	m_rom = m_rom_region->base();
 	m_cart_rom = m_cart_device->get_cart_base();
 	m_cart_size = m_cart_device->get_cart_size();
+	std::fill(std::begin(m_cart_read_offsets), std::end(m_cart_read_offsets), 0);
 
 	// populate palettes
 	m_composite_phase_invert = false;
@@ -578,6 +580,8 @@ inline void gime_device::update_memory()
 void gime_device::update_memory(int bank)
 {
 	// choose bank
+	int const bank_index = bank;
+	bool cart_selected = false;
 	assert((bank >= 0) && (bank < std::size(m_read_banks)) && (bank < std::size(m_write_banks)));
 	memory_bank *read_bank = m_read_banks[bank];
 	memory_bank *write_bank = m_write_banks[bank];
@@ -632,6 +636,8 @@ void gime_device::update_memory(int bank)
 			if (m_cart_rom)
 			{
 				// perform the look up (ROM page is pinned to MMU slot)
+				m_cart_read_offsets[bank_index] = (((bank & 3) ^ 2) * 0x2000) % m_cart_size + offset;
+				cart_selected = m_cart_device->cts_read_is_dynamic();
 				memory = &m_cart_rom[(((bank & 3) ^ 2) * 0x2000) % m_cart_size];
 			}
 			else
@@ -652,6 +658,10 @@ void gime_device::update_memory(int bank)
 		is_read_only = false;
 	}
 
+	// Dynamic cartridges (e.g. flash status and read-triggered programming)
+	// need CTS cycles only in pages that currently select cartridge ROM.
+	m_write_cart_page(bank_index, cart_selected ? 1 : 0);
+
 	// set the banks
 	if (memory)
 	{
@@ -663,6 +673,18 @@ void gime_device::update_memory(int bank)
 		read_bank->set_base(m_dummy_bank);
 		write_bank->set_base(m_dummy_bank);
 	}
+}
+
+
+
+//-------------------------------------------------
+//  cart_page_r - cartridge ROM read for a page
+//  mapped to a dynamic cartridge
+//-------------------------------------------------
+
+u8 gime_device::cart_page_r(int page, offs_t offset)
+{
+	return m_cart_device->cts_read(m_cart_read_offsets[page] + offset);
 }
 
 

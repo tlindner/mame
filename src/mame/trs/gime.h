@@ -38,6 +38,10 @@ public:
 	auto firq_wr_callback() { return m_write_firq.bind(); }
 	auto floating_bus_rd_callback() { return m_read_floating_bus.bind(); }
 
+	// offset is the CPU page (0-8); data is 1 when reads from it must go to
+	// cart_r for a dynamic cartridge, 0 when the page's banks serve them
+	auto cart_page_wr_callback() { return m_write_cart_page.bind(); }
+
 	// read/write
 	uint8_t read(offs_t offset);
 	void write(offs_t offset, uint8_t data);
@@ -50,6 +54,9 @@ public:
 
 	// updates the cart ROM
 	void update_cart_rom();
+
+	// cartridge ROM reads for a page mapped to a dynamic cartridge
+	template <int Page> u8 cart_r(offs_t offset) { return cart_page_r(Page, offset); }
 
 	/* updates the screen -- this will call begin_update(),
 	   followed by update_row() repeatedly and after all row
@@ -145,6 +152,7 @@ protected:
 	devcb_write_line   m_write_irq;
 	devcb_write_line   m_write_firq;
 	devcb_read8        m_read_floating_bus;
+	devcb_write8       m_write_cart_page;
 
 	// device state
 	uint8_t                     m_gime_registers[16];
@@ -183,6 +191,7 @@ protected:
 	required_device<cococart_slot_device> m_cart_device;
 	memory_bank *               m_read_banks[9];
 	memory_bank *               m_write_banks[9];
+	offs_t                      m_cart_read_offsets[9];
 	uint8_t *                   m_rom;
 	required_memory_region      m_rom_region;
 	uint8_t *                   m_cart_rom;
@@ -193,6 +202,7 @@ protected:
 	uint8_t                     m_dummy_bank[0x2000];
 
 	// read/write
+	u8 cart_page_r(int page, offs_t offset);
 	uint8_t read_gime_register(offs_t offset);
 	uint8_t read_mmu_register(offs_t offset);
 	uint8_t read_palette_register(offs_t offset);
