@@ -48,18 +48,25 @@ private:
 	void port_d_w(u8 data);
 	u8 port_d_r();
 	u8 mcu_read(u8 reg) const;
-	void mcu_write(u8 reg, u8 data);
+	TIMER_CALLBACK_MEMBER(mcu_write);
+	TIMER_CALLBACK_MEMBER(restore_bank);
+	TIMER_CALLBACK_MEMBER(host_read_ack);
+	TIMER_CALLBACK_MEMBER(host_write);
 	void update_mcu_irq();
 
 	required_device<atmega328_device> m_mcu;
 	required_device<sst_39sf010_device> m_flash;
 	required_device<spi_sdcard_device> m_sdcard;
 	required_ioport m_switches;
+	required_ioport m_button;
 	bool const m_dragon;
 	bool m_power_on;
 	u8 m_bank;
 	u8 m_port_c;
 	u8 m_port_d;
+	u8 m_ddr_c;
+	u8 m_ddr_d;
+	memory_passthrough_handler m_ddr_tap;
 	bool m_miso;
 	u8 m_registers[4];
 	u8 m_command;
