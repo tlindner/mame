@@ -77,7 +77,7 @@ ROM_START(coco_sdc)
 	ROM_LOAD("sdc_dos.rom", 0x00000, 0x4000, CRC(0a16c181) SHA1(16e110743914e0682ec21e5d905476fb1eec174e))
 
 	ROM_REGION(0x8000, "mcu", ROMREGION_ERASEFF)
-	ROM_LOAD("atmega328p.bin", 0x0000, 0x8000, CRC(16ed5ab1) SHA1(85b273fc8fb85814eb5a8ff8830e74a2ef0c0d74))
+	ROM_LOAD("sdc_mcu.u1", 0x0000, 0x8000, CRC(16ed5ab1) SHA1(85b273fc8fb85814eb5a8ff8830e74a2ef0c0d74))
 	ROM_REGION(0x400, "eeprom", ROMREGION_ERASEFF)
 ROM_END
 
@@ -91,7 +91,7 @@ ROM_START(dragon_sdc)
 
 	ROM_REGION(0x8000, "mcu", ROMREGION_ERASEFF)
 	// Identical to FIRMWARE.BIN in the Dragon SETUP.VDK, plus bootloader.
-	ROM_LOAD("atmega328p.bin", 0x0000, 0x8000, CRC(16ed5ab1) SHA1(85b273fc8fb85814eb5a8ff8830e74a2ef0c0d74))
+	ROM_LOAD("sdc_mcu.u1", 0x0000, 0x8000, CRC(16ed5ab1) SHA1(85b273fc8fb85814eb5a8ff8830e74a2ef0c0d74))
 	ROM_REGION(0x400, "eeprom", ROMREGION_ERASEFF)
 ROM_END
 
@@ -106,6 +106,9 @@ static INPUT_PORTS_START(dragon_sdc)
 	PORT_CONFSETTING(0x05, "5")
 	PORT_CONFSETTING(0x06, "6")
 	PORT_CONFSETTING(0x07, "7")
+
+	PORT_START("BUTTON")
+	PORT_BIT(0x20, IP_ACTIVE_LOW, IPT_OTHER) PORT_NAME("Switch Disk")
 INPUT_PORTS_END
 
 static INPUT_PORTS_START(coco_sdc)
@@ -120,6 +123,9 @@ static INPUT_PORTS_START(coco_sdc)
 	PORT_CONFSETTING(0x06, "6")
 	PORT_CONFSETTING(0x07, "7")
 
+	PORT_START("BUTTON")
+	PORT_BIT(0x20, IP_ACTIVE_LOW, IPT_OTHER) PORT_NAME("Switch Disk")
+
 	PORT_START("AUTO")
 	PORT_CONFNAME(0x01, 0x00, "Cartridge Auto-Start Jumper")
 	PORT_CONFSETTING(0x00, "Not Installed")
@@ -133,6 +139,7 @@ coco_sdc_device_base::coco_sdc_device_base(const machine_config &mconfig, device
 	, m_flash(*this, "flash")
 	, m_sdcard(*this, "sdcard")
 	, m_switches(*this, "SWITCHES")
+	, m_button(*this, "BUTTON")
 	, m_dragon(dragon)
 	, m_power_on(true)
 	, m_miso(true)
@@ -166,8 +173,8 @@ void coco_sdc_device_base::device_add_mconfig(machine_config &config)
 	m_mcu->gpio_out<atmega328_device::GPIOB>().set(FUNC(coco_sdc_device_base::port_b_w));
 	m_mcu->gpio_in<atmega328_device::GPIOB>().set([this] () -> u8 { return (m_miso ? 0x10 : 0x00) | (m_command_pending ? 0x01 : 0x00); });
 	m_mcu->gpio_out<atmega328_device::GPIOC>().set(FUNC(coco_sdc_device_base::port_c_w));
-	// DRGN switch on RA0 (sampled as an input; high = CoCo), button released.
-	m_mcu->gpio_in<atmega328_device::GPIOC>().set_constant(m_dragon ? 0x20 : 0x21);
+	// DRGN switch on RA0 (sampled as an input; high = CoCo), button on PC5.
+	m_mcu->gpio_in<atmega328_device::GPIOC>().set([this] () -> u8 { return m_button->read() | (m_dragon ? 0x00 : 0x01); });
 	m_mcu->gpio_in<atmega328_device::GPIOD>().set(FUNC(coco_sdc_device_base::port_d_r));
 	m_mcu->gpio_out<atmega328_device::GPIOD>().set(FUNC(coco_sdc_device_base::port_d_w));
 
@@ -192,8 +199,12 @@ void coco_sdc_device_base::port_c_w(u8 data)
 	{
 		m_strobe_write = BIT(data, 3);
 		m_strobe_reg = data & 7;
-		if (m_strobe_write && BIT(m_mcu->space(AS_DATA).read_byte(0x27), 4))
-			mcu_write(m_strobe_reg, m_port_d);
+		if (m_strobe_write && BIT(m_ddr_c, 4))
+		{
+			machine().scheduler().synchronize(
+					timer_expired_delegate(FUNC(coco_sdc_device_base::mcu_write), this),
+					(m_strobe_reg << 8) | m_port_d);
+		}
 	}
 	else if (BIT(m_port_c, 4) && !BIT(data, 4))
 	{
@@ -208,11 +219,6 @@ void coco_sdc_device_base::port_c_w(u8 data)
 				update_mcu_irq();
 			}
 		}
-		if (m_transfer_active && m_strobe_write && m_strobe_reg == 4 && ((m_port_c & 7) == 7))
-		{
-			m_drq = true;
-			update_lines();
-		}
 	}
 	m_port_c = data;
 }
@@ -223,13 +229,18 @@ void coco_sdc_device_base::port_d_w(u8 data)
 	// raises XD0 to restore the DIP-switch bank. RUN @bank,R suppresses
 	// this pulse using its retained SRAM flag; RESET is not wired to U2.
 	if ((m_port_c & 0x1f) == 0x1c && (data & 0xf8) == 0xf8 && !BIT(m_port_d, 0) && BIT(data, 0)
-		&& BIT(m_mcu->space(AS_DATA).read_byte(0x2a), 0))
+		&& BIT(m_ddr_d, 0))
 	{
-		m_bank = m_switches->read() & 7;
-		m_flash_programming = false;
-		cart_base_changed();
+		machine().scheduler().synchronize(timer_expired_delegate(FUNC(coco_sdc_device_base::restore_bank), this));
 	}
 	m_port_d = data;
+}
+
+TIMER_CALLBACK_MEMBER(coco_sdc_device_base::restore_bank)
+{
+	m_bank = m_switches->read() & 7;
+	m_flash_programming = false;
+	cart_base_changed();
 }
 
 u8 coco_sdc_device_base::mcu_read(u8 reg) const
@@ -264,8 +275,10 @@ u8 coco_sdc_device_base::port_d_r()
 	return mcu_read(m_port_c & 7);
 }
 
-void coco_sdc_device_base::mcu_write(u8 reg, u8 data)
+TIMER_CALLBACK_MEMBER(coco_sdc_device_base::mcu_write)
 {
+	u8 const reg = param >> 8;
+	u8 const data = param & 0xff;
 	LOGMASKED(LOG_BUS, "%s: MCU write RA=%u XD=%02x\n", machine().describe_context(), reg, data);
 	if (reg == 1)
 	{
@@ -337,10 +350,7 @@ u8 coco_sdc_device_base::scs_read(offs_t offset)
 				? m_registers[0]
 				: ((m_registers[0] & ~2) | (m_drq ? 2 : 0));
 		if (!machine().side_effects_disabled())
-		{
-			m_intrq = false;
-			update_lines();
-		}
+			machine().scheduler().synchronize(timer_expired_delegate(FUNC(coco_sdc_device_base::host_read_ack), this), 8);
 		return result;
 	}
 	case 9:
@@ -351,10 +361,7 @@ u8 coco_sdc_device_base::scs_read(offs_t offset)
 	{
 		u8 const result = m_registers[3];
 		if (!machine().side_effects_disabled())
-		{
-			m_drq = false;
-			update_lines();
-		}
+			machine().scheduler().synchronize(timer_expired_delegate(FUNC(coco_sdc_device_base::host_read_ack), this), 11);
 		return result;
 	}
 	default:
@@ -362,11 +369,33 @@ u8 coco_sdc_device_base::scs_read(offs_t offset)
 	}
 }
 
+TIMER_CALLBACK_MEMBER(coco_sdc_device_base::host_read_ack)
+{
+	if (param == 8)
+		m_intrq = false; // reading status acknowledges INTRQ
+	else
+		m_drq = false; // reading data acknowledges DRQ
+	update_lines();
+}
+
 void coco_sdc_device_base::scs_write(offs_t offset, u8 data)
 {
 	offset = host_offset(offset);
 	LOGMASKED(LOG_HOST, "%s: Host write %02x=%02x\n", machine().describe_context(), offset, data);
-	switch (offset & 0x1b)
+	// The MCU sees host writes through CPLD latches; hand them over in sync.
+	machine().scheduler().synchronize(
+			timer_expired_delegate(FUNC(coco_sdc_device_base::host_write), this),
+			((offset & 0x1b) << 8) | data);
+	// The two processors exchange individual bytes/words through hardware
+	// latches.  Keep them interleaved while a command is in flight.
+	machine().scheduler().perfect_quantum(attotime::from_msec(1));
+}
+
+TIMER_CALLBACK_MEMBER(coco_sdc_device_base::host_write)
+{
+	offs_t const offset = param >> 8;
+	u8 const data = param & 0xff;
+	switch (offset)
 	{
 	case 0:
 		m_dskreg = data;
@@ -403,16 +432,30 @@ void coco_sdc_device_base::scs_write(offs_t offset, u8 data)
 		update_lines();
 		break;
 	}
-	// The two processors exchange individual bytes/words through hardware
-	// latches.  Keep them interleaved while a command is in flight.
-	machine().scheduler().perfect_quantum(attotime::from_msec(1));
 }
 
 void coco_sdc_device_base::device_start()
 {
+	// The MCU reports a released pin as high, which the CPLD would not see
+	// as a driven level.  Watch DDRC and DDRD writes (OUT, SBI and CBI all
+	// reach the data space) to know which pins the MCU is driving.
+	m_ddr_tap = m_mcu->space(AS_DATA).install_write_tap(
+			0x27, 0x2a, "ddr_w",
+			[this] (offs_t offset, u8 &data, u8 mem_mask)
+			{
+				if (offset == 0x27)
+					m_ddr_c = data;
+				else if (offset == 0x2a)
+					m_ddr_d = data;
+			});
+
+	m_bank = 0;
+
 	save_item(NAME(m_bank));
 	save_item(NAME(m_port_c));
 	save_item(NAME(m_port_d));
+	save_item(NAME(m_ddr_c));
+	save_item(NAME(m_ddr_d));
 	save_item(NAME(m_miso));
 	save_item(NAME(m_registers));
 	save_item(NAME(m_command));
@@ -444,6 +487,7 @@ void coco_sdc_device_base::device_reset()
 	m_strobe_reg = 0;
 	m_read_data = 0xff;
 	m_port_c = m_port_d = 0;
+	m_ddr_c = m_ddr_d = 0; // the MCU resets with the card, clearing its DDRs
 	update_lines();
 	cart_base_changed();
 }
@@ -459,12 +503,13 @@ void coco_sdc_device_base::device_reset_after_children()
 	// The CoCo RESET pin resets the MCU; it reports EXTRF rather than PORF
 	// in MCUSR, so the bootloader can retain RUN @bank,R and mounted disks.
 	m_power_on = false;
-	port_b_w(0x04); // /SS high, release MISO before firmware starts.
-	update_mcu_irq();
 }
 
 u8 *coco_sdc_device_base::get_cart_base()
 {
+	// The host can ask while it is starting, before the flash has started.
+	if (!m_flash->started())
+		return nullptr;
 	return m_flash->base() + (u32(m_bank) << 14);
 }
 
@@ -504,7 +549,7 @@ u8 dragon_sdc_device::mcu_dskreg() const
 
 u8 coco_sdc_device_base::cts_read(offs_t offset)
 {
-	offs_t const address = (u32(m_bank) << 14) | (offset & 0x3fff);
+	offs_t const address = (u32(m_bank) << 14) + (offset & 0x3fff);
 	// The CPLD substitutes the data latch and pulses /WE on CTS reads
 	// when bit 7 of the bank register is set. The enable is consumed by
 	// that cycle; subsequent reads verify the flash. CPU writes do not program it.
