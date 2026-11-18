@@ -62,6 +62,13 @@ public:
 	void ms1600(machine_config &config);
 
 protected:
+	// MAME device clocks are whole Hz, and 14.318181 MHz isn't a multiple of 16.
+	// Deriving the CPU (/16) and VDG (/4) clocks from it separately makes them
+	// drift apart by about one VDG clock per second, so mid-line video changes
+	// timed by the CPU move around.  Rounding down to a multiple of 16 Hz keeps
+	// the SAM's clock ratios exact.
+	static constexpr u32 NTSC_OSC = (14.318181_MHz_XTAL / 16).value() * 16; // 14,318,176 Hz
+
 	virtual void machine_start() override ATTR_COLD;
 
 	// PIA1
