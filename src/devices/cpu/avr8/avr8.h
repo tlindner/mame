@@ -1164,6 +1164,7 @@ protected:
 	void timsk1_w(uint8_t data);
 
 	template <int TimerMode, int ChannelModeA, int ChannelModeB> void timer1_tick();
+	uint16_t timer1_dual_slope_tick(int mode, uint16_t count);
 	void timer1_tick_normal() { timer1_tick<WGM1_NORMAL, OCR_NORM, OCR_NORM>(); };
 	void timer1_tick_pwm8_pc() { timer1_tick<WGM1_PWM_8_PC, OCR_NORM, OCR_NORM>(); };
 	void timer1_tick_pwm9_pc() { timer1_tick<WGM1_PWM_9_PC, OCR_NORM, OCR_NORM>(); };
@@ -1232,6 +1233,7 @@ protected:
 	timer_func m_timer1_ticks[16*16];
 	timer_func m_timer1_tick;
 	uint16_t m_ocr1[3];
+	bool m_timer1_down;
 
 	// timer 2
 	void tccr2a_w(uint8_t data);
