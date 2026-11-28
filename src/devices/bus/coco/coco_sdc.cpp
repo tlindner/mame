@@ -40,7 +40,10 @@
     use the real MCU firmware and its SD/FAT implementation. No separate
     WD177x or host-side FAT parser is involved.
 
-    TODO: index pulse timing
+    The index pulse comes from the MCU's Timer1 on PB1 (OC1A, 3.2 ms every
+    200 ms while the drive is selected) and replaces status bit 1 for Type
+    I commands. A real card shows it there; the firmware releases PB1 when
+    the motor is off.
 
     The DRGN DIP switch is modelled as a separate device. In Dragon mode
     the MCU samples RA0 low, the WD-compatible registers move to FF40-FF43
@@ -52,9 +55,15 @@
     CoCo-only, so the Dragon device instead has DOSPlus with that extender
     in bank 0 and DragonDOS 1.0 in bank 1.
 
-    Flash programming is inferred from SETUP.DSK FLASHER: FF43 bit 7 arms
-    one CTS read as a flash write using the FF42 data latch. Unlock,
-    program and erase commands are handled by the SST39SF010 device.
+    Flash programming follows SETUP.DSK FLASHER: write FF43 with bit 7 set,
+    then the data to FF42, then read the CTS address; that read is the
+    flash write. Writing FF42 before arming FF43 doesn't program a real
+    card, so the FF42 write must come while armed. Unlock, program and
+    erase commands are handled by the SST39SF010 device.
+
+    FIXME: a 4K sector erase takes 15.4 ms on a real card (SST39SF010
+    datasheet: 18 ms typical, 25 ms maximum), but the intelfsh device
+    takes 125 ms for every part with 4K sectors.
 
 ***************************************************************************/
 
@@ -185,6 +194,14 @@ void coco_sdc_device_base::device_add_mconfig(machine_config &config)
 
 void coco_sdc_device_base::port_b_w(u8 data)
 {
+	// INDEX on PB1 counts only while the MCU drives it.
+	bool const index = BIT(data, 1) && BIT(m_ddr_b, 1);
+	if (index != m_index_mcu)
+	{
+		m_index_mcu = index;
+		machine().scheduler().synchronize(timer_expired_delegate(FUNC(coco_sdc_device_base::index_w), this), index ? 1 : 0);
+	}
+
 	// The card device uses an active-high select input; the PCB signal is /SS.
 	m_sdcard->spi_ss_w(!BIT(data, 2));
 	if (BIT(data, 2))
@@ -239,7 +256,7 @@ void coco_sdc_device_base::port_d_w(u8 data)
 TIMER_CALLBACK_MEMBER(coco_sdc_device_base::restore_bank)
 {
 	m_bank = m_switches->read() & 7;
-	m_flash_programming = false;
+	m_flash_armed = m_flash_programming = false;
 	cart_base_changed();
 }
 
@@ -346,9 +363,8 @@ u8 coco_sdc_device_base::scs_read(offs_t offset)
 		return (m_flash_data & 0xf8) | m_bank;
 	case 8:
 	{
-		u8 const result = m_type1
-				? m_registers[0]
-				: ((m_registers[0] & ~2) | (m_drq ? 2 : 0));
+		// Bit 1 is INDEX for Type I commands and DRQ otherwise.
+		u8 const result = (m_registers[0] & ~2) | ((m_type1 ? m_index : m_drq) ? 2 : 0);
 		if (!machine().side_effects_disabled())
 			machine().scheduler().synchronize(timer_expired_delegate(FUNC(coco_sdc_device_base::host_read_ack), this), 8);
 		return result;
@@ -367,6 +383,11 @@ u8 coco_sdc_device_base::scs_read(offs_t offset)
 	default:
 		return 0xff;
 	}
+}
+
+TIMER_CALLBACK_MEMBER(coco_sdc_device_base::index_w)
+{
+	m_index = bool(param);
 }
 
 TIMER_CALLBACK_MEMBER(coco_sdc_device_base::host_read_ack)
@@ -403,10 +424,12 @@ TIMER_CALLBACK_MEMBER(coco_sdc_device_base::host_write)
 		break;
 	case 2:
 		m_flash_data = data;
+		m_flash_programming = m_flash_armed;
 		break;
 	case 3:
 		m_bank = data & 7;
-		m_flash_programming = BIT(data, 7);
+		m_flash_armed = BIT(data, 7);
+		m_flash_programming = false;
 		cart_base_changed();
 		break;
 	case 8:
@@ -440,10 +463,12 @@ void coco_sdc_device_base::device_start()
 	// as a driven level.  Watch DDRC and DDRD writes (OUT, SBI and CBI all
 	// reach the data space) to know which pins the MCU is driving.
 	m_ddr_tap = m_mcu->space(AS_DATA).install_write_tap(
-			0x27, 0x2a, "ddr_w",
+			0x24, 0x2a, "ddr_w",
 			[this] (offs_t offset, u8 &data, u8 mem_mask)
 			{
-				if (offset == 0x27)
+				if (offset == 0x24)
+					m_ddr_b = data;
+				else if (offset == 0x27)
 					m_ddr_c = data;
 				else if (offset == 0x2a)
 					m_ddr_d = data;
@@ -454,6 +479,7 @@ void coco_sdc_device_base::device_start()
 	save_item(NAME(m_bank));
 	save_item(NAME(m_port_c));
 	save_item(NAME(m_port_d));
+	save_item(NAME(m_ddr_b));
 	save_item(NAME(m_ddr_c));
 	save_item(NAME(m_ddr_d));
 	save_item(NAME(m_miso));
@@ -461,7 +487,10 @@ void coco_sdc_device_base::device_start()
 	save_item(NAME(m_command));
 	save_item(NAME(m_dskreg));
 	save_item(NAME(m_flash_data));
+	save_item(NAME(m_flash_armed));
 	save_item(NAME(m_flash_programming));
+	save_item(NAME(m_index_mcu));
+	save_item(NAME(m_index));
 	save_item(NAME(m_command_pending));
 	save_item(NAME(m_drq));
 	save_item(NAME(m_intrq));
@@ -480,14 +509,15 @@ void coco_sdc_device_base::device_reset()
 	std::fill(std::begin(m_registers), std::end(m_registers), 0);
 	m_registers[2] = 1;
 	m_command = m_dskreg = m_flash_data = 0;
-	m_flash_programming = false;
+	m_flash_armed = m_flash_programming = false;
+	m_index_mcu = m_index = false;
 	m_command_pending = m_drq = m_intrq = false;
 	m_strobe_write = m_transfer_active = false;
 	m_type1 = true;
 	m_strobe_reg = 0;
 	m_read_data = 0xff;
 	m_port_c = m_port_d = 0;
-	m_ddr_c = m_ddr_d = 0; // the MCU resets with the card, clearing its DDRs
+	m_ddr_b = m_ddr_c = m_ddr_d = 0; // the MCU resets with the card, clearing its DDRs
 	update_lines();
 	cart_base_changed();
 }
@@ -550,9 +580,10 @@ u8 dragon_sdc_device::mcu_dskreg() const
 u8 coco_sdc_device_base::cts_read(offs_t offset)
 {
 	offs_t const address = (u32(m_bank) << 14) + (offset & 0x3fff);
-	// The CPLD substitutes the data latch and pulses /WE on CTS reads
-	// when bit 7 of the bank register is set. The enable is consumed by
-	// that cycle; subsequent reads verify the flash. CPU writes do not program it.
+	// After an FF42 write while FF43 bit 7 is set, the CPLD substitutes
+	// the data latch and pulses /WE on the next CTS read. That cycle
+	// consumes the write; later reads verify the flash. CPU writes do not
+	// program it.
 	if (m_flash_programming)
 	{
 		if (!machine().side_effects_disabled())

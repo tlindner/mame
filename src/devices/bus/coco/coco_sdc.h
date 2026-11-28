@@ -51,6 +51,7 @@ private:
 	TIMER_CALLBACK_MEMBER(mcu_write);
 	TIMER_CALLBACK_MEMBER(restore_bank);
 	TIMER_CALLBACK_MEMBER(host_read_ack);
+	TIMER_CALLBACK_MEMBER(index_w);
 	TIMER_CALLBACK_MEMBER(host_write);
 	void update_mcu_irq();
 
@@ -64,6 +65,7 @@ private:
 	u8 m_bank;
 	u8 m_port_c;
 	u8 m_port_d;
+	u8 m_ddr_b;
 	u8 m_ddr_c;
 	u8 m_ddr_d;
 	memory_passthrough_handler m_ddr_tap;
@@ -71,7 +73,10 @@ private:
 	u8 m_registers[4];
 	u8 m_command;
 	u8 m_flash_data;
+	bool m_flash_armed;
 	bool m_flash_programming;
+	bool m_index_mcu;
+	bool m_index;
 	bool m_command_pending;
 	bool m_strobe_write;
 	u8 m_strobe_reg;
