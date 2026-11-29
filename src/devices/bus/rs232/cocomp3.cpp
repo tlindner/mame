@@ -1200,7 +1200,8 @@ void serial_cocomp3_device::scan_card(const card_fs::entry &dir, const std::stri
 // A folder component with no '*' in its first 8 characters must be the
 // whole 8-character name and nothing more: the real module plays
 // "/STOCKING/*MP3" (STOCKMP3.BIN), while "/MUSIC/" and "/EIGHTDIR*/" fail.
-// That fits a chip that compares the 8-byte name field when it finds no '*'.
+// That fits a chip that compares the 8-byte name field when it finds no '*'
+// - including shorter names padded with spaces (P14, test 4).
 // A file with an 8-character name works the same way, with the extension
 // right after the name: "/MUSIC*/EIGHTCHRMP3" plays EIGHTCHR.MP3, while
 // EIGHTCHR.MP3, EIGHTCHR, EIGHTCHR*, EIGHTCHR*MP3 and EIGHTCHR/MP3 find nothing.
@@ -1209,14 +1210,19 @@ static bool path_match(const std::string &pattern, const std::string &name, bool
 	size_t const star = pattern.find('*');
 	if (star == std::string::npos || star > 7)
 	{
+		// No '*': the component is the raw 8.3 directory field - the name
+		// padded with spaces to 8 characters (P14: "/AB      /" and
+		// "SONG    MP3" match exactly; "/AB/" and "SONG MP3" find nothing).
 		size_t const dot = name.find('.');
-		std::string const base = name.substr(0, dot);
-		std::string const ext = (dot == std::string::npos) ? std::string() : name.substr(dot + 1);
-		if (base.size() != 8)
+		std::string base = name.substr(0, dot);
+		std::string ext = (dot == std::string::npos) ? std::string() : name.substr(dot + 1);
+		if (base.size() > 8)
 			return false;
+		base.resize(8, ' ');
 		if (!is_file)
 			return ext.empty() && pattern == base;
-		return !ext.empty() && pattern == base + ext;
+		ext.resize(3, ' ');
+		return pattern == base + ext;
 	}
 	std::string_view const prefix(pattern.data(), star);
 	std::string_view const ext(pattern.data() + star + 1, pattern.size() - star - 1);
@@ -1256,6 +1262,13 @@ int serial_cocomp3_device::find_path(const std::string &path) const
 	// card: match each component against the 8.3 names, first in entry order
 	if (path.empty() || path[0] != '/')
 		return -1;  // hardware: the leading slash is required
+	if (path.size() >= 51)
+	{
+		// P15: paths of 51+ bytes failed on hardware (the longest ones also
+		// left the module silent until power-cycled, not emulated)
+		LOGFILE("path too long (%d bytes): %s\n", int(path.size()), path);
+		return -1;
+	}
 	std::vector<std::string> const want = split_path(path);
 	for (int i = 0; i < int(m_tracks.size()); i++)
 	{
