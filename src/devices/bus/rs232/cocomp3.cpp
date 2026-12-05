@@ -1453,7 +1453,8 @@ void serial_cocomp3_device::track_finished()
 		break;
 
 	case MODE_RANDOM_FOLDER:
-		next = pick_random(ffirst, fcount);
+		// hardware: picked with repeats, so a track can play twice in a row
+		next = ffirst + int(machine().rand() % std::max(fcount, 1));
 		break;
 
 	case MODE_FOLDER_ONCE:
