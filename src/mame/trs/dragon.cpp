@@ -604,6 +604,7 @@ void dragon64_state::dragon64(machine_config &config)
 	rs232.dcd_handler().set(m_acia, FUNC(mos6551_device::write_dcd));
 	rs232.dsr_handler().set(m_acia, FUNC(mos6551_device::write_dsr));
 	rs232.cts_handler().set(m_acia, FUNC(mos6551_device::write_cts));
+	rs232.set_option_machine_config("cocomp3", [this] (device_t *device) { cocomp3_cassette_cable(device); });
 
 	// software lists
 	SOFTWARE_LIST(config, "dragon_flex_list").set_original("dragon_flex");
