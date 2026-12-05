@@ -22,9 +22,9 @@
     Slimes, for example, wants /LAD/00001.MP3 and so on on the card.
 
     Numbering, path matching, timing and the other behaviour modelled here
-    were measured on a real module (hwtest/ in the CoCoMP3 project): within
-    each folder its MP3 and WAV files come first in directory-entry order,
-    then its subfolders depth-first; paths match the 8.3 short names.
+    were measured on a real module: within each folder its MP3 and WAV
+    files come first in directory-entry order, then its subfolders
+    depth-first; paths match the 8.3 short names.
 
     The real device's transistor interface sends its replies inverted
     compared to standard RS-232, so the CoCo reads PIA1 PB0 low when the
@@ -42,7 +42,9 @@
     cassette input, where software can read it through the cassette
     comparator and hear it with AUDIO ON. With a cable plugged in, the jack
     switch cuts the cassette feed and stereo goes to the line out. The
-    "CoCoMP3 Line Out Jack" configuration setting selects which.
+    "CoCoMP3 Line Out Jack" configuration setting selects which. Sound
+    output 2 is the cassette cable: the host routes it (on a CoCo, to the
+    MC14529 sound selector's cassette input).
 
     Save states: the card's track list and the file being played are
     not saved; they're read from the card again when a state is loaded,
@@ -53,20 +55,25 @@
 #include "emu.h"
 #include "cocomp3.h"
 
-#include "multibyte.h"
+#include "sound/mp3_audio.h"
 
 #include "diserial.h"
 #include "speaker.h"
 
-#include "machine/mc14529.h"
-#include "sound/mp3_audio.h"
-
-
 #include "corestr.h"
+#include "multibyte.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <numbers>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #define LOG_COMMAND (1U << 1)
 #define LOG_FILE    (1U << 2)
@@ -102,7 +109,6 @@ public:
 	bool mount(reader read);
 	void unmount() { m_type = NONE; }
 	bool mounted() const { return m_type != NONE; }
-	bool is_exfat() const { return m_type == EXFAT; }
 	u32 root() const { return m_root; }
 
 	std::vector<entry> list(u32 cluster, u64 size = 0, bool contiguous = false) const;
@@ -110,6 +116,10 @@ public:
 
 private:
 	enum type_t { NONE, FAT12, FAT16, FAT32, EXFAT };
+
+	// a file or directory larger than this isn't read (a damaged entry
+	// could otherwise ask for the whole card)
+	static constexpr u64 MAX_READ = 256 << 20;
 
 	u32 next_cluster(u32 cluster) const;
 	u64 cluster_offset(u32 cluster) const { return m_heap + u64(cluster - 2) * m_cluster_size; }
@@ -157,12 +167,19 @@ bool card_fs::mount(reader read)
 
 	if (!memcmp(&sec[3], "EXFAT   ", 8))
 	{
-		m_bps = 1U << sec[108];
-		m_cluster_size = m_bps << sec[109];
+		// sectors of 512 to 4096 bytes, clusters of at most 32 MiB
+		u8 const bps_shift = sec[108];
+		u8 const spc_shift = sec[109];
+		if (bps_shift < 9 || bps_shift > 12 || (bps_shift + spc_shift) > 25)
+			return false;
+		m_bps = 1U << bps_shift;
+		m_cluster_size = m_bps << spc_shift;
 		m_fat = m_base + u64(get_u32le(&sec[80])) * m_bps;
 		m_heap = m_base + u64(get_u32le(&sec[88])) * m_bps;
 		m_clusters = get_u32le(&sec[92]);
 		m_root = get_u32le(&sec[96]);
+		if (!m_clusters || m_root < 2 || (m_root - 2) >= m_clusters)
+			return false;
 		m_type = EXFAT;
 		return true;
 	}
@@ -215,15 +232,15 @@ u32 card_fs::next_cluster(u32 cluster) const
 		if (!m_read(m_fat + u64(cluster) * 4, b, 4))
 			return 0;
 		{
-			u32 const next = get_u32le(b) & 0x0fffffff;
-			return (next >= 0x0ffffff8 || next < 2) ? 0 : next;
+			u32 const next = get_u32le(b) & 0x0fff'ffff;
+			return (next >= 0x0fff'fff8 || next < 2) ? 0 : next;
 		}
 	case EXFAT:
 		if (!m_read(m_fat + u64(cluster) * 4, b, 4))
 			return 0;
 		{
 			u32 const next = get_u32le(b);
-			return (next >= 0xfffffff7 || next < 2) ? 0 : next;
+			return (next >= 0xffff'fff7 || next < 2) ? 0 : next;
 		}
 	default:
 		return 0;
@@ -233,9 +250,13 @@ u32 card_fs::next_cluster(u32 cluster) const
 bool card_fs::read_chain(u32 cluster, u64 limit, bool contiguous, std::vector<u8> &data) const
 {
 	data.clear();
+	if (limit != ~u64(0) && limit > MAX_READ)
+		return false;
 	u32 guard = m_clusters + 2;
 	while (cluster >= 2 && data.size() < limit && guard--)
 	{
+		if (data.size() >= MAX_READ)
+			return false;   // a looped or damaged cluster chain
 		size_t const pos = data.size();
 		u32 const count = u32(std::min<u64>(m_cluster_size, limit - pos));
 		data.resize(pos + count);
@@ -256,7 +277,7 @@ bool card_fs::load(const entry &e, std::vector<u8> &data) const
 	return read_chain(e.cluster, e.size, e.contiguous, data) && data.size() == e.size;
 }
 
-static std::string ucs2_to_ascii(const std::u16string &s)
+std::string ucs2_to_ascii(const std::u16string &s)
 {
 	std::string out;
 	for (char16_t c : s)
@@ -297,7 +318,8 @@ std::vector<card_fs::entry> card_fs::list(u32 cluster, u64 size, bool contiguous
 				continue;
 			u8 const secondaries = e[1];
 			u16 const attr = get_u16le(e + 4);
-			if (i + (secondaries + 1) * 32 > dir.size() || dir[i + 32] != 0xc0)
+			// a file has a stream extension entry and at least one name entry
+			if (secondaries < 2 || (i + (secondaries + 1) * 32) > dir.size() || dir[i + 32] != 0xc0)
 				continue;
 			u8 const *const s = &dir[i + 32];
 			entry ent;
@@ -307,7 +329,7 @@ std::vector<card_fs::entry> card_fs::list(u32 cluster, u64 size, bool contiguous
 			ent.size = get_u64le(s + 24);
 			u8 const name_len = s[3];
 			std::u16string name;
-			for (unsigned n = 2; n <= secondaries && name.size() < name_len; n++)
+			for (u32 n = 2; n <= secondaries && name.size() < name_len; n++)
 			{
 				u8 const *const f = &dir[i + n * 32];
 				if (f[0] != 0xc1)
@@ -338,8 +360,8 @@ std::vector<card_fs::entry> card_fs::list(u32 cluster, u64 size, bool contiguous
 		{
 			// long name pieces come last part first
 			std::u16string part;
-			static const int offs[] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
-			for (int o : offs)
+			static constexpr int LFN_OFFSETS[] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+			for (int o : LFN_OFFSETS)
 			{
 				char16_t const c = get_u16le(e + o);
 				if (c == 0 || c == 0xffff)
@@ -408,9 +430,10 @@ class serial_cocomp3_device : public device_t,
 public:
 	serial_cocomp3_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
+	// device_rs232_port_interface implementation
 	virtual void input_txd(int state) override { device_serial_interface::rx_w(state); }
 
-	// device_image_interface
+	// device_image_interface implementation
 	virtual std::pair<std::error_condition, std::string> call_load() override;
 	virtual void call_unload() override;
 	virtual bool is_readable() const noexcept override { return true; }
@@ -424,12 +447,13 @@ public:
 	virtual const char *image_type_name() const noexcept override { return "mp3card"; }
 	virtual const char *image_brief_type_name() const noexcept override { return "mp3c"; }
 
-	// cocomp3_cassette_interface
+	// cocomp3_cassette_interface implementation
 	virtual double cassette_input() override;
 
 	DECLARE_INPUT_CHANGED_MEMBER(jack_changed);
 
 protected:
+	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 	virtual void device_pre_save() override ATTR_COLD;
@@ -437,10 +461,12 @@ protected:
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
+	// device_serial_interface implementation
 	virtual void tra_callback() override;
 	virtual void tra_complete() override;
 	virtual void rcv_complete() override;
 
+	// device_sound_interface implementation
 	virtual void sound_stream_update(sound_stream &stream) override;
 
 private:
@@ -479,7 +505,6 @@ private:
 
 	struct folder
 	{
-		std::string short_path;
 		int first = 0;
 		int count = 0;
 	};
@@ -499,9 +524,9 @@ private:
 
 	static constexpr int MAX_VOLUME = 30;
 	static constexpr attotime INTERBYTE_TIMEOUT = attotime::from_msec(20);
-	static constexpr double CASSETTE_GAIN = 0.5;
+	static constexpr double CASSETTE_GAIN = 0.5;                               // the CoCo drivers route output 2 with this gain too
 
-	// Timings measured on a real CoCoMP3 (hwtest/MP3TEST.BAS, Nov 2026)
+	// measured on a real CoCoMP3
 	static constexpr double START_DELAY = 0.33;                                // command to first audio
 	static constexpr attotime CD_PAUSE_DELAY = attotime::from_msec(170);       // pause to CD idle
 	static constexpr attotime CD_STOP_DELAY = attotime::from_msec(310);        // stop to CD idle
@@ -617,7 +642,7 @@ private:
 
 	// WAV
 	bool m_is_wav;
-	u16 m_wav_format;           // 1 = PCM, 3 = IEEE float
+	u16 m_wav_format;           // 1 = PCM
 	u16 m_wav_channels;
 	u16 m_wav_bits;
 	u16 m_wav_align;
@@ -698,14 +723,6 @@ void serial_cocomp3_device::device_add_mconfig(machine_config &config)
 	SPEAKER(config, "lineout", 2).front();
 	add_route(0, "lineout", 1.0, 0);
 	add_route(1, "lineout", 1.0, 1);
-
-	// On a CoCo the cassette cable feeds the MC14529 sound selector's
-	// cassette input, so it is heard only when software selects it
-	// (AUDIO ON). Elsewhere, let it be heard directly.
-	if (dynamic_cast<mc14529_device *>(config.root_device().subdevice("mux")))
-		add_route(2, ":mux", CASSETTE_GAIN, mc14529_device::y_sound_input(1));
-	else
-		add_route(2, "lineout", 0.5);
 }
 
 void serial_cocomp3_device::device_start()
@@ -796,6 +813,9 @@ void serial_cocomp3_device::device_post_load()
 
 void serial_cocomp3_device::device_reset()
 {
+	// The real module has its own power and ignores a CoCo reset or power cycle; resetting it with
+	// the machine is deliberate, as the only way to reset it in MAME.
+
 	// idle line, inverted (see header comment)
 	output_rxd(0);
 	output_dcd(1);
@@ -1270,7 +1290,7 @@ void serial_cocomp3_device::process_packet()
 //  track list
 //-------------------------------------------------
 
-static bool is_audio_file(std::string_view name)
+bool is_audio_file(std::string_view name)
 {
 	if (name.size() < 4)
 		return false;
@@ -1313,7 +1333,7 @@ void serial_cocomp3_device::scan_card(const card_fs::entry &dir, const std::stri
 		if (folder_index < 0)
 		{
 			folder_index = m_folders.size();
-			m_folders.push_back(folder{ path.empty() ? "/" : path, int(m_tracks.size()), 0 });
+			m_folders.push_back(folder{ int(m_tracks.size()), 0 });
 		}
 		m_folders[folder_index].count++;
 
@@ -1338,17 +1358,17 @@ void serial_cocomp3_device::scan_card(const card_fs::entry &dir, const std::stri
 // whole 8-character name and nothing more: the real module plays
 // "/STOCKING/*MP3" (STOCKMP3.BIN), while "/MUSIC/" and "/EIGHTDIR*/" fail.
 // That fits a chip that compares the 8-byte name field when it finds no '*'
-// - including shorter names padded with spaces (P14, test 4).
+// - including shorter names padded with spaces.
 // A file with an 8-character name works the same way, with the extension
 // right after the name: "/MUSIC*/EIGHTCHRMP3" plays EIGHTCHR.MP3, while
 // EIGHTCHR.MP3, EIGHTCHR, EIGHTCHR*, EIGHTCHR*MP3 and EIGHTCHR/MP3 find nothing.
-static bool path_match(const std::string &pattern, const std::string &name, bool is_file)
+bool path_match(const std::string &pattern, const std::string &name, bool is_file)
 {
 	size_t const star = pattern.find('*');
 	if (star == std::string::npos || star > 7)
 	{
 		// No '*': the component is the raw 8.3 directory field - the name
-		// padded with spaces to 8 characters (P14: "/AB      /" and
+		// padded with spaces to 8 characters ("/AB      /" and
 		// "SONG    MP3" match exactly; "/AB/" and "SONG MP3" find nothing).
 		size_t const dot = name.find('.');
 		std::string base = name.substr(0, dot);
@@ -1375,7 +1395,7 @@ static bool path_match(const std::string &pattern, const std::string &name, bool
 	return !ext.empty() && ext == name_ext;    // hardware: "NAME*" and "*" alone find nothing
 }
 
-static std::vector<std::string> split_path(const std::string &path)
+std::vector<std::string> split_path(const std::string &path)
 {
 	std::vector<std::string> parts;
 	size_t start = 0;
@@ -1401,8 +1421,8 @@ int serial_cocomp3_device::find_path(const std::string &path) const
 		return -1;  // hardware: the leading slash is required
 	if (path.size() >= 51)
 	{
-		// P15: paths of 51+ bytes failed on hardware (the longest ones also
-		// left the module silent until power-cycled, not emulated)
+		// paths of 51 bytes or more failed on hardware (the longest ones
+		// also left the module silent until power-cycled, not emulated)
 		LOGFILE("path too long (%d bytes): %s\n", int(path.size()), path);
 		return -1;
 	}
@@ -1492,7 +1512,7 @@ bool serial_cocomp3_device::start_track(int index, u64 file_pos)
 
 	if (!load_track(index, m_file))
 	{
-		LOGFILE("can't load %s\n", m_tracks[index].short_path);
+		logerror("can't load %s\n", m_tracks[index].short_path);
 		m_file.clear();
 		return false;
 	}
@@ -1674,8 +1694,8 @@ bool serial_cocomp3_device::decode_mp3_frame()
 	}
 }
 
-// RIFF/WAVE: PCM 8/16/24/32-bit or IEEE float, any channel count (the
-// first two are played). Leaves m_file_pos at the start of the data.
+// RIFF/WAVE: 8-bit or 16-bit PCM, mono or stereo, as the real module
+// plays. Leaves m_file_pos at the start of the data.
 bool serial_cocomp3_device::parse_wav()
 {
 	if (m_file.size() < 12 || memcmp(&m_file[0], "RIFF", 4) || memcmp(&m_file[8], "WAVE", 4))
@@ -1726,9 +1746,10 @@ bool serial_cocomp3_device::parse_wav()
 	return false;
 }
 
+// parse_wav() accepts only 8-bit and 16-bit PCM, mono or stereo
 bool serial_cocomp3_device::decode_wav_frame()
 {
-	unsigned const bytes = (m_wav_bits + 7) / 8;
+	u32 const bytes = m_wav_bits / 8;
 	int frames = 0;
 	while (frames < 1152 && m_file_pos + m_wav_align <= m_wav_end)
 	{
@@ -1736,25 +1757,7 @@ bool serial_cocomp3_device::decode_wav_frame()
 		for (int ch = 0; ch < 2; ch++)
 		{
 			u8 const *const s = p + std::min<int>(ch, m_wav_channels - 1) * bytes;
-			s16 v;
-			if (m_wav_format == 3)
-			{
-				u32 const bits = get_u32le(s);
-				float f;
-				memcpy(&f, &bits, sizeof(f));
-				v = s16(std::clamp(f, -1.0f, 1.0f) * 32767.0f);
-			}
-			else
-			{
-				switch (m_wav_bits)
-				{
-				case 8:  v = s16((s[0] - 0x80) << 8); break;
-				case 16: v = s16(get_u16le(s)); break;
-				case 24: v = s16(get_u16le(s + 1)); break;
-				default: v = s16(get_u16le(s + 2)); break;
-				}
-			}
-			m_samples[frames * 2 + ch] = v;
+			m_samples[frames * 2 + ch] = (bytes == 1) ? s16((s[0] - 0x80) << 8) : s16(get_u16le(s));
 		}
 		m_file_pos += m_wav_align;
 		frames++;
@@ -1958,5 +1961,7 @@ double serial_cocomp3_device::cassette_input()
 
 } // anonymous namespace
 
+
+cocomp3_cassette_interface::~cocomp3_cassette_interface() = default;
 
 DEFINE_DEVICE_TYPE_PRIVATE(SERIAL_COCOMP3, device_rs232_port_interface, serial_cocomp3_device, "serial_cocomp3", "CoCoMP3 Serial MP3 Player")

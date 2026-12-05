@@ -19,7 +19,6 @@
 #include "bus/coco/coco_dwsock.h"
 #include "bus/coco/cococart.h"
 #include "bus/rs232/rs232.h"
-#include "bus/rs232/cocomp3.h"
 #include "imagedev/cassette.h"
 #include "machine/6821pia.h"
 #include "machine/bankdev.h"
@@ -29,6 +28,9 @@
 #include "sound/dac.h"
 
 #include "screen.h"
+
+
+class cocomp3_cassette_interface;
 
 
 //**************************************************************************
@@ -132,6 +134,7 @@ public:
 
 	void coco_sound(machine_config &config);
 	void coco_floating(machine_config &config);
+	void cocomp3_cassette_cable(device_t *device) ATTR_COLD;
 
 	void coco_floating_map(address_map &map) ATTR_COLD;
 
@@ -175,7 +178,6 @@ protected:
 	required_device<cassette_image_device> m_cassette;
 	required_device<address_map_bank_device> m_floating;
 	optional_device<rs232_port_device> m_rs232;
-	cocomp3_cassette_interface *m_cassette_feed = nullptr;    // CoCoMP3 cassette cable, if plugged in
 	optional_device<coco_vhd_image_device> m_vhd_0;
 	optional_device<coco_vhd_image_device> m_vhd_1;
 	optional_device<beckerport_device> m_beckerport;
@@ -204,6 +206,9 @@ protected:
 
 	// safety to prevent stack overflow when reading floating bus
 	bool m_in_floating_bus_read = false;
+
+	// a CoCoMP3 on the serial port, whose cassette cable feeds the cassette input
+	cocomp3_cassette_interface *m_cassette_feed;
 
 private:
 	int current_joystick_value(uint8_t mux_value);

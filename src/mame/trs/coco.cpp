@@ -77,6 +77,8 @@
 #include "emu.h"
 #include "coco.h"
 
+#include "bus/rs232/cocomp3.h"
+
 //#define VERBOSE (LOG_GENERAL)
 #include "logmacro.h"
 
@@ -114,8 +116,22 @@ coco_state::coco_state(const machine_config &mconfig, device_type type, const ch
 	m_keyboard(*this, "row%u", 0),
 	m_joystick_type_right(*this, CTRL_SEL_RIGHT),
 	m_joystick_type_left(*this, CTRL_SEL_LEFT),
-	m_in_floating_bus_read(false)
+	m_in_floating_bus_read(false),
+	m_cassette_feed(nullptr)
 {
+}
+
+
+//-------------------------------------------------
+//  cocomp3_cassette_cable - a CoCoMP3 on the
+//  serial port: its cassette cable (sound output 2)
+//  goes to the sound selector's cassette input
+//-------------------------------------------------
+
+void coco_state::cocomp3_cassette_cable(device_t *device)
+{
+	// the gain matches CASSETTE_GAIN in the device, which scales the comparator level the same way
+	dynamic_cast<device_sound_interface &>(*device).add_route(2, m_mux, 0.5, mc14529_device::y_sound_input(1));
 }
 
 
