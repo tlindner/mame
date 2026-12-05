@@ -90,6 +90,8 @@ end
 		MAME_DIR .. "src/lib/util/dynamicclass.h",
 		MAME_DIR .. "src/lib/util/dynamicclass.ipp",
 		MAME_DIR .. "src/lib/util/endianness.h",
+		MAME_DIR .. "src/lib/util/fatreader.cpp",
+		MAME_DIR .. "src/lib/util/fatreader.h",
 		MAME_DIR .. "src/lib/util/flac.cpp",
 		MAME_DIR .. "src/lib/util/flac.h",
 		MAME_DIR .. "src/lib/util/harddisk.cpp",

@@ -61,14 +61,13 @@
 #include "speaker.h"
 
 #include "corestr.h"
+#include "fatreader.h"
 #include "multibyte.h"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -86,335 +85,6 @@
 
 
 namespace {
-
-//**************************************************************************
-//  CARD FILESYSTEM (read-only FAT12/16/32 and exFAT)
-//**************************************************************************
-
-class card_fs
-{
-public:
-	struct entry
-	{
-		std::string short_name;     // 8.3 as "NAME.EXT" (FAT); long name on exFAT
-		std::string long_name;      // long name, or the 8.3 name when there is none
-		bool is_dir = false;
-		u32 cluster = 0;
-		u64 size = 0;
-		bool contiguous = false;    // exFAT NoFatChain
-	};
-
-	using reader = std::function<bool (u64 offset, void *buffer, u32 length)>;
-
-	bool mount(reader read);
-	void unmount() { m_type = NONE; }
-	bool mounted() const { return m_type != NONE; }
-	u32 root() const { return m_root; }
-
-	std::vector<entry> list(u32 cluster, u64 size = 0, bool contiguous = false) const;
-	bool load(const entry &e, std::vector<u8> &data) const;
-
-private:
-	enum type_t { NONE, FAT12, FAT16, FAT32, EXFAT };
-
-	// a file or directory larger than this isn't read (a damaged entry
-	// could otherwise ask for the whole card)
-	static constexpr u64 MAX_READ = 256 << 20;
-
-	u32 next_cluster(u32 cluster) const;
-	u64 cluster_offset(u32 cluster) const { return m_heap + u64(cluster - 2) * m_cluster_size; }
-	bool read_chain(u32 cluster, u64 limit, bool contiguous, std::vector<u8> &data) const;
-
-	reader m_read;
-	type_t m_type = NONE;
-	u64 m_base = 0;             // partition start
-	u32 m_bps = 512;
-	u32 m_cluster_size = 0;
-	u64 m_fat = 0;              // first FAT
-	u64 m_heap = 0;             // cluster 2
-	u64 m_root_dir = 0;         // FAT12/16 fixed root
-	u32 m_root_entries = 0;
-	u32 m_root = 0;             // root cluster (0 = fixed FAT12/16 root)
-	u32 m_clusters = 0;
-};
-
-bool card_fs::mount(reader read)
-{
-	m_read = std::move(read);
-	m_type = NONE;
-	u8 sec[512];
-
-	// MBR with a partition table, or a filesystem from sector 0
-	m_base = 0;
-	if (!m_read(0, sec, 512))
-		return false;
-	bool const boot0 = (sec[0] == 0xeb || sec[0] == 0xe9) && sec[510] == 0x55 && sec[511] == 0xaa;
-	if (!boot0 && sec[510] == 0x55 && sec[511] == 0xaa)
-	{
-		for (int i = 0; i < 4; i++)
-		{
-			u8 const *const p = &sec[446 + i * 16];
-			u32 const lba = get_u32le(p + 8);
-			if (p[4] && lba)
-			{
-				m_base = u64(lba) * 512;
-				break;
-			}
-		}
-		if (!m_read(m_base, sec, 512))
-			return false;
-	}
-
-	if (!memcmp(&sec[3], "EXFAT   ", 8))
-	{
-		// sectors of 512 to 4096 bytes, clusters of at most 32 MiB
-		u8 const bps_shift = sec[108];
-		u8 const spc_shift = sec[109];
-		if (bps_shift < 9 || bps_shift > 12 || (bps_shift + spc_shift) > 25)
-			return false;
-		m_bps = 1U << bps_shift;
-		m_cluster_size = m_bps << spc_shift;
-		m_fat = m_base + u64(get_u32le(&sec[80])) * m_bps;
-		m_heap = m_base + u64(get_u32le(&sec[88])) * m_bps;
-		m_clusters = get_u32le(&sec[92]);
-		m_root = get_u32le(&sec[96]);
-		if (!m_clusters || m_root < 2 || (m_root - 2) >= m_clusters)
-			return false;
-		m_type = EXFAT;
-		return true;
-	}
-
-	m_bps = get_u16le(&sec[11]);
-	u32 const spc = sec[13];
-	u32 const reserved = get_u16le(&sec[14]);
-	u32 const fats = sec[16];
-	m_root_entries = get_u16le(&sec[17]);
-	u32 const total = get_u16le(&sec[19]) ? get_u16le(&sec[19]) : get_u32le(&sec[32]);
-	u32 const fat_size = get_u16le(&sec[22]) ? get_u16le(&sec[22]) : get_u32le(&sec[36]);
-	if (!m_bps || (m_bps & (m_bps - 1)) || !spc || !fats || !fat_size)
-		return false;
-
-	u32 const root_sectors = (m_root_entries * 32 + m_bps - 1) / m_bps;
-	u32 const first_data = reserved + fats * fat_size + root_sectors;
-	if (total <= first_data)
-		return false;
-	m_cluster_size = spc * m_bps;
-	m_clusters = (total - first_data) / spc;
-	m_fat = m_base + u64(reserved) * m_bps;
-	m_root_dir = m_base + u64(reserved + fats * fat_size) * m_bps;
-	m_heap = m_base + u64(first_data) * m_bps;
-	m_type = (m_clusters < 4085) ? FAT12 : (m_clusters < 65525) ? FAT16 : FAT32;
-	m_root = (m_type == FAT32) ? get_u32le(&sec[44]) : 0;
-	return true;
-}
-
-u32 card_fs::next_cluster(u32 cluster) const
-{
-	u8 b[4];
-	switch (m_type)
-	{
-	case FAT12:
-		if (!m_read(m_fat + cluster + cluster / 2, b, 2))
-			return 0;
-		{
-			u16 const v = get_u16le(b);
-			u32 const next = (cluster & 1) ? (v >> 4) : (v & 0xfff);
-			return (next >= 0xff8 || next < 2) ? 0 : next;
-		}
-	case FAT16:
-		if (!m_read(m_fat + cluster * 2, b, 2))
-			return 0;
-		{
-			u32 const next = get_u16le(b);
-			return (next >= 0xfff8 || next < 2) ? 0 : next;
-		}
-	case FAT32:
-		if (!m_read(m_fat + u64(cluster) * 4, b, 4))
-			return 0;
-		{
-			u32 const next = get_u32le(b) & 0x0fff'ffff;
-			return (next >= 0x0fff'fff8 || next < 2) ? 0 : next;
-		}
-	case EXFAT:
-		if (!m_read(m_fat + u64(cluster) * 4, b, 4))
-			return 0;
-		{
-			u32 const next = get_u32le(b);
-			return (next >= 0xffff'fff7 || next < 2) ? 0 : next;
-		}
-	default:
-		return 0;
-	}
-}
-
-bool card_fs::read_chain(u32 cluster, u64 limit, bool contiguous, std::vector<u8> &data) const
-{
-	data.clear();
-	if (limit != ~u64(0) && limit > MAX_READ)
-		return false;
-	u32 guard = m_clusters + 2;
-	while (cluster >= 2 && data.size() < limit && guard--)
-	{
-		if (data.size() >= MAX_READ)
-			return false;   // a looped or damaged cluster chain
-		size_t const pos = data.size();
-		u32 const count = u32(std::min<u64>(m_cluster_size, limit - pos));
-		data.resize(pos + count);
-		if (!m_read(cluster_offset(cluster), &data[pos], count))
-			return false;
-		cluster = contiguous ? (cluster + 1) : next_cluster(cluster);
-	}
-	return data.size() >= limit || limit == ~u64(0);
-}
-
-bool card_fs::load(const entry &e, std::vector<u8> &data) const
-{
-	if (!e.size)
-	{
-		data.clear();
-		return true;
-	}
-	return read_chain(e.cluster, e.size, e.contiguous, data) && data.size() == e.size;
-}
-
-std::string ucs2_to_ascii(const std::u16string &s)
-{
-	std::string out;
-	for (char16_t c : s)
-		out += (c && c < 0x80) ? char(c) : '_';
-	return out;
-}
-
-std::vector<card_fs::entry> card_fs::list(u32 cluster, u64 size, bool contiguous) const
-{
-	std::vector<entry> result;
-	std::vector<u8> dir;
-
-	if (m_type == NONE)
-		return result;
-	if (m_type != EXFAT && cluster == 0)
-	{
-		dir.resize(m_root_entries * 32);
-		if (!m_read(m_root_dir, dir.data(), dir.size()))
-			return result;
-	}
-	else if (contiguous && size)
-	{
-		if (!read_chain(cluster, size, true, dir))
-			return result;
-	}
-	else if (!read_chain(cluster, ~u64(0), false, dir))
-		return result;
-
-	if (m_type == EXFAT)
-	{
-		// file entry 85, stream extension C0, file name entries C1
-		for (size_t i = 0; i + 32 <= dir.size(); i += 32)
-		{
-			u8 const *const e = &dir[i];
-			if (e[0] == 0x00)
-				break;
-			if (e[0] != 0x85)
-				continue;
-			u8 const secondaries = e[1];
-			u16 const attr = get_u16le(e + 4);
-			// a file has a stream extension entry and at least one name entry
-			if (secondaries < 2 || (i + (secondaries + 1) * 32) > dir.size() || dir[i + 32] != 0xc0)
-				continue;
-			u8 const *const s = &dir[i + 32];
-			entry ent;
-			ent.is_dir = attr & 0x10;
-			ent.contiguous = s[1] & 0x02;
-			ent.cluster = get_u32le(s + 20);
-			ent.size = get_u64le(s + 24);
-			u8 const name_len = s[3];
-			std::u16string name;
-			for (u32 n = 2; n <= secondaries && name.size() < name_len; n++)
-			{
-				u8 const *const f = &dir[i + n * 32];
-				if (f[0] != 0xc1)
-					break;
-				for (int c = 0; c < 15 && name.size() < name_len; c++)
-					name += char16_t(get_u16le(f + 2 + c * 2));
-			}
-			ent.long_name = ucs2_to_ascii(name);
-			ent.short_name = ent.long_name;
-			result.push_back(std::move(ent));
-			i += secondaries * 32;
-		}
-		return result;
-	}
-
-	std::u16string lfn;
-	for (size_t i = 0; i + 32 <= dir.size(); i += 32)
-	{
-		u8 const *const e = &dir[i];
-		if (e[0] == 0x00)
-			break;
-		if (e[0] == 0xe5)
-		{
-			lfn.clear();
-			continue;
-		}
-		if (e[11] == 0x0f)
-		{
-			// long name pieces come last part first
-			std::u16string part;
-			static constexpr int LFN_OFFSETS[] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
-			for (int o : LFN_OFFSETS)
-			{
-				char16_t const c = get_u16le(e + o);
-				if (c == 0 || c == 0xffff)
-					break;
-				part += c;
-			}
-			if (e[0] & 0x40)
-				lfn = part;
-			else
-				lfn = part + lfn;
-			continue;
-		}
-		if (e[11] & 0x08)
-		{
-			lfn.clear();
-			continue;   // volume label
-		}
-
-		std::string name(reinterpret_cast<const char *>(e), 8);
-		std::string ext(reinterpret_cast<const char *>(e + 8), 3);
-		name.erase(name.find_last_not_of(' ') + 1);
-		ext.erase(ext.find_last_not_of(' ') + 1);
-		if (!name.empty() && u8(name[0]) == 0x05)
-			name[0] = char(0xe5);
-		if (name == "." || name == "..")
-		{
-			lfn.clear();
-			continue;
-		}
-
-		entry ent;
-		ent.short_name = ext.empty() ? name : (name + "." + ext);
-		if (!lfn.empty())
-			ent.long_name = ucs2_to_ascii(lfn);
-		else
-		{
-			// Windows NT case bits: 0x08 lowercase name, 0x10 lowercase extension
-			std::string n = name, x = ext;
-			if (e[12] & 0x08)
-				std::transform(n.begin(), n.end(), n.begin(), [] (char c) { return char(tolower(u8(c))); });
-			if (e[12] & 0x10)
-				std::transform(x.begin(), x.end(), x.begin(), [] (char c) { return char(tolower(u8(c))); });
-			ent.long_name = x.empty() ? n : (n + "." + x);
-		}
-		lfn.clear();
-		ent.is_dir = e[11] & 0x10;
-		ent.cluster = (m_type == FAT32 ? (u32(get_u16le(e + 20)) << 16) : 0) | get_u16le(e + 26);
-		ent.size = get_u32le(e + 28);
-		result.push_back(std::move(ent));
-	}
-	return result;
-}
-
 
 //**************************************************************************
 //  DEVICE
@@ -498,7 +168,7 @@ private:
 
 	struct track
 	{
-		card_fs::entry entry;
+		util::fat_reader::entry entry;
 		std::string short_path;     // "/MUSIC/00001.MP3"
 		int folder = -1;
 	};
@@ -549,7 +219,7 @@ private:
 
 	// track list
 	void scan_tracks();
-	void scan_card(const card_fs::entry &dir, const std::string &path, int depth);
+	void scan_card(const util::fat_reader::entry &dir, const std::string &path, int depth);
 	int find_path(const std::string &path) const;
 	bool read_card(u64 offset, void *buffer, u32 length);
 
@@ -593,7 +263,7 @@ private:
 	u16 m_reply_count;
 
 	// card
-	card_fs m_fs;
+	util::fat_reader m_fs;
 	std::vector<track> m_tracks;
 	std::vector<folder> m_folders;
 
@@ -1305,7 +975,7 @@ void serial_cocomp3_device::scan_tracks()
 
 	if (m_fs.mounted())
 	{
-		card_fs::entry root;
+		util::fat_reader::entry root;
 		root.cluster = m_fs.root();
 		scan_card(root, "", 0);
 		LOGFILE("card: %d tracks in %d folders\n", int(m_tracks.size()), int(m_folders.size()));
@@ -1318,14 +988,14 @@ void serial_cocomp3_device::scan_tracks()
 // subfolder in entry order, depth-first. So the root's files are 1, 2, ...
 // and every folder's tracks are one contiguous run. Folders without audio
 // files are not folders for 0E/0F.
-void serial_cocomp3_device::scan_card(const card_fs::entry &dir, const std::string &path, int depth)
+void serial_cocomp3_device::scan_card(const util::fat_reader::entry &dir, const std::string &path, int depth)
 {
 	if (depth > 16)
 		return;
 
-	std::vector<card_fs::entry> entries = m_fs.list(dir.cluster, dir.size, dir.contiguous);
+	std::vector<util::fat_reader::entry> entries = m_fs.list(dir.cluster, dir.size, dir.contiguous);
 	int folder_index = -1;
-	for (card_fs::entry &e : entries)
+	for (util::fat_reader::entry &e : entries)
 	{
 		if (e.is_dir || !is_audio_file(e.short_name))
 			continue;
@@ -1344,7 +1014,7 @@ void serial_cocomp3_device::scan_card(const card_fs::entry &dir, const std::stri
 		m_tracks.push_back(std::move(t));
 	}
 
-	for (card_fs::entry &e : entries)
+	for (util::fat_reader::entry &e : entries)
 		if (e.is_dir)
 			scan_card(e, path + "/" + e.short_name, depth + 1);
 }
