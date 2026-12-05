@@ -45,8 +45,6 @@
     "CoCoMP3 Line Out Jack" configuration setting selects which.
 
     TODO:
-    - EQ filters
-    - the power-on volume (20 or 30) and the noise heard at volume 0
     - save state support for an MP3 that is playing
 
 ***************************************************************************/
@@ -66,7 +64,9 @@
 #include "corestr.h"
 
 #include <algorithm>
+#include <cmath>
 #include <deque>
+#include <numbers>
 
 #define LOG_COMMAND (1U << 1)
 #define LOG_FILE    (1U << 2)
@@ -488,6 +488,13 @@ private:
 		size_t file_pos = 0;
 	};
 
+	// EQ: overall gain, a low shelf, three peaks and a high shelf
+	struct eq_band
+	{
+		bool active = false;
+		double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+	};
+
 	static constexpr int MAX_VOLUME = 30;
 	static constexpr attotime INTERBYTE_TIMEOUT = attotime::from_msec(20);
 	static constexpr double CASSETTE_GAIN = 0.5;
@@ -500,6 +507,9 @@ private:
 	static constexpr attotime HOLD_STOP = attotime::from_msec(375);            // replies wait this long after stop
 	static constexpr double VOL_DB_STEP = 1.61;                                // measured amplitude step per volume unit
 	static constexpr double COMPARATOR_THRESHOLD = 0.00028;                    // cassette comparator offset (volume 1 = 5.8x this)
+	static constexpr double CASSETTE_BASS_CUT = 250.0;                         // Hz, high-pass on the cassette feed
+	static constexpr int POWER_ON_VOLUME = 30;
+	static constexpr attotime CD_TRACK_GAP = attotime::from_usec(12'500);     // CD idle dip when the module changes track itself
 
 	TIMER_CALLBACK_MEMBER(send_reply);
 	TIMER_CALLBACK_MEMBER(update_sample_rate);
@@ -522,10 +532,12 @@ private:
 	void stop(attotime cd_delay = attotime::zero);
 	void track_finished();
 	int folder_of(int index) const { return (index >= 0 && index < int(m_tracks.size())) ? m_tracks[index].folder : -1; }
-	int pick_random(int first, int count);
 	void set_dcd_playing(bool playing, attotime delay = attotime::zero);
 	bool busy() const;
 	void send_reply_packet();
+	void build_eq(int eq, int rate, bool reset_state);
+	float apply_eq(int ch, float x);
+	float cassette_feed(float x, double period);
 
 	// decoding
 	bool fill_window();
@@ -568,6 +580,8 @@ private:
 	size_t m_combination_pos;
 	bool m_jack_plugged;
 	float m_cassette_level;
+	double m_bass_x;            // cassette feed high-pass: last input and output
+	double m_bass_y;
 	double m_lead_in;           // seconds of silence before a started track is heard
 
 	// decoder
@@ -582,6 +596,14 @@ private:
 	int m_sample_index;
 	int m_channels;
 	int m_sample_rate;
+
+	// EQ
+	std::array<eq_band, 5> m_eq_bands;
+	double m_eq_z1[5][2];       // filter state per band and channel
+	double m_eq_z2[5][2];
+	double m_eq_gain;
+	s32 m_eq_built;             // EQ setting the filters were built for (-1: none)
+	s32 m_eq_rate;              // sample rate they were built for
 
 	// WAV
 	bool m_is_wav;
@@ -607,7 +629,7 @@ serial_cocomp3_device::serial_cocomp3_device(const machine_config &mconfig, cons
 	, m_track(-1)
 	, m_status(STATUS_STOP)
 	, m_mode(MODE_SINGLE_STOP)
-	, m_volume(20)
+	, m_volume(POWER_ON_VOLUME)
 	, m_eq(0)
 	, m_cycle_times(0)
 	, m_cycles_done(0)
@@ -615,6 +637,8 @@ serial_cocomp3_device::serial_cocomp3_device(const machine_config &mconfig, cons
 	, m_combination_pos(0)
 	, m_jack_plugged(false)
 	, m_cassette_level(0)
+	, m_bass_x(0)
+	, m_bass_y(0)
 	, m_lead_in(0)
 	, m_file_pos(0)
 	, m_frame_pos(0)
@@ -623,6 +647,11 @@ serial_cocomp3_device::serial_cocomp3_device(const machine_config &mconfig, cons
 	, m_sample_index(0)
 	, m_channels(2)
 	, m_sample_rate(44100)
+	, m_eq_z1()
+	, m_eq_z2()
+	, m_eq_gain(1.0)
+	, m_eq_built(-1)
+	, m_eq_rate(0)
 	, m_is_wav(false)
 	, m_wav_format(1)
 	, m_wav_channels(2)
@@ -686,9 +715,12 @@ void serial_cocomp3_device::device_reset()
 	m_last_rx = attotime::zero;
 
 	m_jack_plugged = m_jack->read() & 1;
-	m_volume = 20;
+	m_volume = POWER_ON_VOLUME;
 	m_mode = MODE_SINGLE_STOP;
 	m_eq = 0;
+	m_eq_built = -1;
+	m_eq_rate = 0;
+	m_bass_x = m_bass_y = 0;
 	m_cycle_times = 0;
 	m_cycles_done = 0;
 	m_interlude = false;
@@ -1067,7 +1099,7 @@ void serial_cocomp3_device::process_packet()
 		}
 		break;
 
-	case 0x1a: // EQ (not modelled)
+	case 0x1a: // EQ: 0 normal, 1 pop, 2 rock, 3 jazz, 4 classical
 		if (len >= 1)
 		{
 			LOGCMD("EQ %d\n", data[0]);
@@ -1305,9 +1337,12 @@ void serial_cocomp3_device::set_dcd_playing(bool playing, attotime delay)
 		m_cd_timer->adjust(delay);
 }
 
+// param 0: go idle unless playing; param 1: end of the dip at a track change
 TIMER_CALLBACK_MEMBER(serial_cocomp3_device::cd_idle)
 {
-	if (m_status != STATUS_PLAY)
+	if (param)
+		output_dcd((m_status == STATUS_PLAY) ? 0 : 1);
+	else if (m_status != STATUS_PLAY)
 		output_dcd(1);
 }
 
@@ -1383,17 +1418,6 @@ bool serial_cocomp3_device::play_track(int index)
 	return true;
 }
 
-int serial_cocomp3_device::pick_random(int first, int count)
-{
-	if (count <= 1)
-		return first;
-	int next;
-	do
-		next = first + int(machine().rand() % count);
-	while (next == m_track);
-	return next;
-}
-
 // called from the stream update when the current file runs out
 void serial_cocomp3_device::track_finished()
 {
@@ -1443,7 +1467,8 @@ void serial_cocomp3_device::track_finished()
 		break;
 
 	case MODE_RANDOM:
-		next = pick_random(0, count);
+		// hardware: picked with repeats, as in folder random
+		next = int(machine().rand() % count);
 		break;
 
 	case MODE_LOOP_FOLDER:
@@ -1468,6 +1493,12 @@ void serial_cocomp3_device::track_finished()
 
 	if (next < 0 || !start_track(next))
 		stop();
+	else
+	{
+		// hardware: CD goes idle for about 12.5 ms between the tracks
+		output_dcd(1);
+		m_cd_timer->adjust(CD_TRACK_GAP, 1);
+	}
 }
 
 bool serial_cocomp3_device::fill_window()
@@ -1638,20 +1669,127 @@ TIMER_CALLBACK_MEMBER(serial_cocomp3_device::update_sample_rate)
 	m_stream->set_sample_rate(m_sample_rate);
 }
 
+// EQ curves fitted to levels measured on a real module at 100 Hz, 300 Hz,
+// 1 kHz, 3 kHz and 8 kHz. Pop is about 13 dB quieter than normal except in
+// the bass; rock cuts the deep bass and lifts the rest 2 dB; jazz scoops
+// 300 Hz to 3 kHz; classical keeps mainly a band around 1 kHz. Between and
+// beyond the measured points the curves are a guess. Other EQ values are
+// treated as normal.
+void serial_cocomp3_device::build_eq(int eq, int rate, bool reset_state)
+{
+	m_eq_built = eq;
+	m_eq_rate = rate;
+	if (reset_state)
+	{
+		std::fill_n(&m_eq_z1[0][0], 10, 0.0);
+		std::fill_n(&m_eq_z2[0][0], 10, 0.0);
+	}
+
+	struct curve { double gain_db; double band_db[5]; };
+	static constexpr curve EQ_CURVES[4] = {
+		{ -12.9, {  18.9, -1.5,  0.5, -2.4, -4.2 } },  // 1 pop
+		{   1.8, { -17.4, -1.3,  0.5,  0.1,  0.0 } },  // 2 rock
+		{  -4.5, {   7.3, -4.1, -3.4,  0.1,  6.2 } },  // 3 jazz
+		{ -10.3, {  -2.8,  3.4, 12.2, -1.7, -5.6 } },  // 4 classical
+	};
+	static constexpr double EQ_FREQ[5] = { 150, 300, 1000, 3000, 5500 };
+	static constexpr double PEAK_Q = 0.9;
+
+	for (eq_band &band : m_eq_bands)
+		band = eq_band();
+	m_eq_gain = 1.0;
+	if (eq < 1 || eq > 4 || rate <= 0)
+		return;
+
+	curve const &c = EQ_CURVES[eq - 1];
+	m_eq_gain = pow(10.0, c.gain_db / 20.0);
+	for (int i = 0; i < 5; i++)
+	{
+		if (EQ_FREQ[i] >= 0.45 * rate)
+			continue;
+		double const a = pow(10.0, c.band_db[i] / 40.0);
+		double const w = 2.0 * std::numbers::pi * EQ_FREQ[i] / rate;
+		double const cw = cos(w), sw = sin(w);
+		double b0, b1, b2, a0, a1, a2;
+		if (i == 0 || i == 4)
+		{
+			// shelf, slope 1
+			double const sq = 2.0 * sqrt(a) * sw / 2.0 * sqrt(2.0);
+			double const sign = (i == 0) ? 1.0 : -1.0;
+			b0 = a * ((a + 1) - sign * (a - 1) * cw + sq);
+			b1 = sign * 2 * a * ((a - 1) - sign * (a + 1) * cw);
+			b2 = a * ((a + 1) - sign * (a - 1) * cw - sq);
+			a0 = (a + 1) + sign * (a - 1) * cw + sq;
+			a1 = -sign * 2 * ((a - 1) + sign * (a + 1) * cw);
+			a2 = (a + 1) + sign * (a - 1) * cw - sq;
+		}
+		else
+		{
+			double const al = sw / (2.0 * PEAK_Q);
+			b0 = 1 + al * a;
+			b1 = -2 * cw;
+			b2 = 1 - al * a;
+			a0 = 1 + al / a;
+			a1 = -2 * cw;
+			a2 = 1 - al / a;
+		}
+		eq_band &band = m_eq_bands[i];
+		band.active = true;
+		band.b0 = b0 / a0;
+		band.b1 = b1 / a0;
+		band.b2 = b2 / a0;
+		band.a1 = a1 / a0;
+		band.a2 = a2 / a0;
+	}
+}
+
+float serial_cocomp3_device::apply_eq(int ch, float x)
+{
+	if (m_eq_built < 1 || m_eq_built > 4)
+		return x;
+	double y = x * m_eq_gain;
+	for (int i = 0; i < 5; i++)
+	{
+		eq_band const &band = m_eq_bands[i];
+		if (!band.active)
+			continue;
+		double const out = band.b0 * y + m_eq_z1[i][ch];
+		m_eq_z1[i][ch] = band.b1 * y - band.a1 * out + m_eq_z2[i][ch];
+		m_eq_z2[i][ch] = band.b2 * y - band.a2 * out;
+		y = out;
+	}
+	return float(y);
+}
+
+// On real hardware the cassette comparator saw a 100 Hz tone about 8.6 dB
+// quieter than 1 kHz, and 300 Hz about 1.9 dB quieter, with EQ normal: a
+// bass cut in the cassette path, either the module's output or the CoCo's
+// cassette input. A first-order high-pass at 250 Hz matches it (-8.6 and
+// -2.0 dB). The line-out jack isn't measured, so it isn't filtered.
+float serial_cocomp3_device::cassette_feed(float x, double period)
+{
+	double const rc = 1.0 / (2.0 * std::numbers::pi * CASSETTE_BASS_CUT);
+	m_bass_y = rc / (rc + period) * (m_bass_y + x - m_bass_x);
+	m_bass_x = x;
+	return float(m_bass_y);
+}
+
 void serial_cocomp3_device::sound_stream_update(sound_stream &stream)
 {
 	// measured: each volume step is 1.61 dB (volume 0 is silent)
 	float const gain = m_volume ? float(pow(10.0, VOL_DB_STEP * (m_volume - MAX_VOLUME) / 20.0)) : 0.0f;
 	int pos = 0;
+	if (m_eq != m_eq_built || int(stream.sample_rate()) != m_eq_rate)
+		build_eq(m_eq, int(stream.sample_rate()), true);
 
 	double const period = 1.0 / stream.sample_rate();
 	while (pos < stream.samples() && m_status == STATUS_PLAY && m_lead_in > 0)
 	{
 		m_lead_in -= period;
+		m_cassette_level = cassette_feed(0, period);
 		stream.put(0, pos, 0);
 		stream.put(1, pos, 0);
-		stream.put(2, pos, 0);
-		m_cassette_level = 0;
+		stream.put(2, pos, m_cassette_level);
 		pos++;
 	}
 
@@ -1671,18 +1809,18 @@ void serial_cocomp3_device::sound_stream_update(sound_stream &stream)
 		}
 
 		int const step = std::min(m_channels, 2);
-		float const left = gain * m_samples[m_sample_index * step] / 32768.0f;
-		float const right = gain * m_samples[m_sample_index * step + step - 1] / 32768.0f;
+		float const left = apply_eq(0, gain * m_samples[m_sample_index * step] / 32768.0f);
+		float const right = apply_eq(1, gain * m_samples[m_sample_index * step + step - 1] / 32768.0f);
 		if (m_jack_plugged)
 		{
+			m_cassette_level = cassette_feed(0, period);
 			stream.put(0, pos, left);
 			stream.put(1, pos, right);
-			stream.put(2, pos, 0);
-			m_cassette_level = 0;
+			stream.put(2, pos, m_cassette_level);
 		}
 		else
 		{
-			m_cassette_level = (left + right) * 0.5f;
+			m_cassette_level = cassette_feed((left + right) * 0.5f, period);
 			stream.put(0, pos, 0);
 			stream.put(1, pos, 0);
 			stream.put(2, pos, m_cassette_level);
@@ -1691,13 +1829,12 @@ void serial_cocomp3_device::sound_stream_update(sound_stream &stream)
 		pos++;
 	}
 
-	if (pos < stream.samples())
-		m_cassette_level = 0;
 	for (; pos < stream.samples(); pos++)
 	{
+		m_cassette_level = cassette_feed(0, period);
 		stream.put(0, pos, 0);
 		stream.put(1, pos, 0);
-		stream.put(2, pos, 0);
+		stream.put(2, pos, m_cassette_level);
 	}
 }
 
