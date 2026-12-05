@@ -44,8 +44,9 @@
     switch cuts the cassette feed and stereo goes to the line out. The
     "CoCoMP3 Line Out Jack" configuration setting selects which.
 
-    TODO:
-    - save state support for an MP3 that is playing
+    Save states: the card's track list and the file being played are
+    not saved; they're read from the card again when a state is loaded,
+    so load a state with the same card image it was saved with.
 
 ***************************************************************************/
 
@@ -65,7 +66,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <numbers>
 
 #define LOG_COMMAND (1U << 1)
@@ -432,6 +432,8 @@ public:
 protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_pre_save() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
@@ -484,8 +486,8 @@ private:
 
 	struct position
 	{
-		int track = -1;
-		size_t file_pos = 0;
+		s32 track = -1;
+		u64 file_pos = 0;
 	};
 
 	// EQ: overall gain, a low shelf, three peaks and a high shelf
@@ -516,6 +518,7 @@ private:
 	TIMER_CALLBACK_MEMBER(cd_idle);
 
 	void process_packet();
+	void queue_reply(u8 const *packet, u8 length);
 	void reply_byte(u8 cmd, u8 data);
 	void reply_word(u8 cmd, u16 data);
 
@@ -527,9 +530,10 @@ private:
 
 	// playback
 	bool load_track(int index, std::vector<u8> &data);
-	bool start_track(int index, size_t file_pos = 0);
+	bool start_track(int index, u64 file_pos = 0);
 	bool play_track(int index);
 	void stop(attotime cd_delay = attotime::zero);
+	void stop_playback();
 	void track_finished();
 	int folder_of(int index) const { return (index >= 0 && index < int(m_tracks.size())) ? m_tracks[index].folder : -1; }
 	void set_dcd_playing(bool playing, attotime delay = attotime::zero);
@@ -545,7 +549,7 @@ private:
 	bool decode_mp3_frame();
 	bool decode_wav_frame();
 	bool parse_wav();
-	size_t play_pos() const;
+	u64 play_pos() const;
 
 	required_ioport m_jack;
 
@@ -554,10 +558,14 @@ private:
 	emu_timer *m_cd_timer;
 
 	// receive packet parser
-	std::vector<u8> m_packet;
+	std::array<u8, 3 + 255 + 1> m_packet;
+	u16 m_packet_count;
 	attotime m_last_rx;
 
-	std::deque<u8> m_reply;
+	// reply bytes waiting to be sent
+	std::array<u8, 256> m_reply;
+	u16 m_reply_head;
+	u16 m_reply_count;
 
 	// card
 	card_fs m_fs;
@@ -565,10 +573,10 @@ private:
 	std::vector<folder> m_folders;
 
 	// player state
-	int m_track;
+	s32 m_track;
 	u8 m_status;
 	u8 m_mode;
-	int m_volume;
+	s32 m_volume;
 	u8 m_eq;
 	u16 m_cycle_times;          // 0 = unlimited
 	u16 m_cycles_done;
@@ -576,8 +584,9 @@ private:
 	position m_resume;          // where an interlude returns to
 	position m_comb_resume;     // where a combination returns to (track -1: stop)
 	attotime m_hold_until;      // replies wait until then
-	std::vector<int> m_combination;
-	size_t m_combination_pos;
+	std::array<s32, 128> m_combination;
+	u8 m_combination_count;
+	u8 m_combination_pos;
 	bool m_jack_plugged;
 	float m_cassette_level;
 	double m_bass_x;            // cassette feed high-pass: last input and output
@@ -585,17 +594,18 @@ private:
 	double m_lead_in;           // seconds of silence before a started track is heard
 
 	// decoder
-	std::vector<u8> m_file;
-	size_t m_file_pos;
-	size_t m_frame_pos;         // file offset of the MP3 frame being heard
+	std::vector<u8> m_file;     // not saved: read from the card again on load
+	u64 m_file_size;            // size of m_file when a state is saved
+	u64 m_file_pos;
+	u64 m_frame_pos;            // file offset of the MP3 frame being heard
 	std::array<u8, 0x2000> m_window;
-	int m_window_count;
+	s32 m_window_count;
 	std::unique_ptr<mp3_audio> m_decoder;
 	std::array<s16, 1152 * 2> m_samples;
-	int m_sample_count;
-	int m_sample_index;
-	int m_channels;
-	int m_sample_rate;
+	s32 m_sample_count;
+	s32 m_sample_index;
+	s32 m_channels;
+	s32 m_sample_rate;
 
 	// EQ
 	std::array<eq_band, 5> m_eq_bands;
@@ -612,7 +622,7 @@ private:
 	u16 m_wav_bits;
 	u16 m_wav_align;
 	u32 m_wav_rate;
-	size_t m_wav_end;
+	u64 m_wav_end;
 };
 
 
@@ -626,6 +636,11 @@ serial_cocomp3_device::serial_cocomp3_device(const machine_config &mconfig, cons
 	, m_stream(nullptr)
 	, m_reply_timer(nullptr)
 	, m_cd_timer(nullptr)
+	, m_packet()
+	, m_packet_count(0)
+	, m_reply()
+	, m_reply_head(0)
+	, m_reply_count(0)
 	, m_track(-1)
 	, m_status(STATUS_STOP)
 	, m_mode(MODE_SINGLE_STOP)
@@ -634,12 +649,15 @@ serial_cocomp3_device::serial_cocomp3_device(const machine_config &mconfig, cons
 	, m_cycle_times(0)
 	, m_cycles_done(0)
 	, m_interlude(false)
+	, m_combination()
+	, m_combination_count(0)
 	, m_combination_pos(0)
 	, m_jack_plugged(false)
 	, m_cassette_level(0)
 	, m_bass_x(0)
 	, m_bass_y(0)
 	, m_lead_in(0)
+	, m_file_size(0)
 	, m_file_pos(0)
 	, m_frame_pos(0)
 	, m_window_count(0)
@@ -699,6 +717,81 @@ void serial_cocomp3_device::device_start()
 
 	set_data_frame(1, 8, PARITY_NONE, STOP_BITS_1);
 	set_rate(9600);
+
+	save_item(NAME(m_packet));
+	save_item(NAME(m_packet_count));
+	save_item(NAME(m_last_rx));
+	save_item(NAME(m_reply));
+	save_item(NAME(m_reply_head));
+	save_item(NAME(m_reply_count));
+	save_item(NAME(m_track));
+	save_item(NAME(m_status));
+	save_item(NAME(m_mode));
+	save_item(NAME(m_volume));
+	save_item(NAME(m_eq));
+	save_item(NAME(m_cycle_times));
+	save_item(NAME(m_cycles_done));
+	save_item(NAME(m_interlude));
+	save_item(NAME(m_resume.track));
+	save_item(NAME(m_resume.file_pos));
+	save_item(NAME(m_comb_resume.track));
+	save_item(NAME(m_comb_resume.file_pos));
+	save_item(NAME(m_hold_until));
+	save_item(NAME(m_combination));
+	save_item(NAME(m_combination_count));
+	save_item(NAME(m_combination_pos));
+	save_item(NAME(m_jack_plugged));
+	save_item(NAME(m_cassette_level));
+	save_item(NAME(m_bass_x));
+	save_item(NAME(m_bass_y));
+	save_item(NAME(m_lead_in));
+	save_item(NAME(m_file_size));
+	save_item(NAME(m_file_pos));
+	save_item(NAME(m_frame_pos));
+	save_item(NAME(m_window));
+	save_item(NAME(m_window_count));
+	save_item(NAME(m_samples));
+	save_item(NAME(m_sample_count));
+	save_item(NAME(m_sample_index));
+	save_item(NAME(m_channels));
+	save_item(NAME(m_sample_rate));
+	save_item(NAME(m_eq_z1));
+	save_item(NAME(m_eq_z2));
+	save_item(NAME(m_eq_built));
+	save_item(NAME(m_eq_rate));
+	save_item(NAME(m_is_wav));
+	save_item(NAME(m_wav_format));
+	save_item(NAME(m_wav_channels));
+	save_item(NAME(m_wav_bits));
+	save_item(NAME(m_wav_align));
+	save_item(NAME(m_wav_rate));
+	save_item(NAME(m_wav_end));
+	m_decoder->register_save(*this);
+}
+
+void serial_cocomp3_device::device_pre_save()
+{
+	m_file_size = m_file.size();
+}
+
+void serial_cocomp3_device::device_post_load()
+{
+	// the EQ filter coefficients aren't saved, only their state
+	build_eq(m_eq_built, m_eq_rate, false);
+
+	// read the file being played from the card again
+	m_file.clear();
+	if (m_file_size)
+	{
+		if (m_track < 0 || m_track >= int(m_tracks.size()) || !load_track(m_track, m_file) || m_file.size() != m_file_size || m_file_pos > m_file.size())
+		{
+			logerror("save state: track %d isn't on this card as it was when saved; stopping\n", m_track + 1);
+			stop_playback();
+			m_cd_timer->adjust(attotime::zero);     // CD goes idle
+		}
+	}
+
+	m_stream->set_sample_rate(m_sample_rate);
 }
 
 void serial_cocomp3_device::device_reset()
@@ -710,8 +803,9 @@ void serial_cocomp3_device::device_reset()
 	output_cts(0);
 	output_ri(0);
 
-	m_packet.clear();
-	m_reply.clear();
+	m_packet_count = 0;
+	m_reply_head = 0;
+	m_reply_count = 0;
 	m_last_rx = attotime::zero;
 
 	m_jack_plugged = m_jack->read() & 1;
@@ -724,7 +818,7 @@ void serial_cocomp3_device::device_reset()
 	m_cycle_times = 0;
 	m_cycles_done = 0;
 	m_interlude = false;
-	m_combination.clear();
+	m_combination_count = 0;
 	m_comb_resume = position{};
 	m_hold_until = attotime::zero;
 	m_track = -1;
@@ -793,16 +887,18 @@ void serial_cocomp3_device::tra_callback()
 
 void serial_cocomp3_device::tra_complete()
 {
-	if (!m_reply.empty())
+	if (m_reply_count)
 		m_reply_timer->adjust(attotime::zero);
 }
 
 TIMER_CALLBACK_MEMBER(serial_cocomp3_device::send_reply)
 {
-	if (!m_reply.empty() && is_transmit_register_empty())
+	if (m_reply_count && is_transmit_register_empty())
 	{
-		transmit_register_setup(m_reply.front());
-		m_reply.pop_front();
+		transmit_register_setup(m_reply[m_reply_head]);
+		m_reply_head++;
+		if (!--m_reply_count)
+			m_reply_head = 0;
 	}
 }
 
@@ -813,54 +909,64 @@ void serial_cocomp3_device::rcv_complete()
 
 	// drop a partial packet if the line went quiet
 	attotime const now = machine().time();
-	if (!m_packet.empty() && (now - m_last_rx) > INTERBYTE_TIMEOUT)
-		m_packet.clear();
+	if (m_packet_count && (now - m_last_rx) > INTERBYTE_TIMEOUT)
+		m_packet_count = 0;
 	m_last_rx = now;
 
-	if (m_packet.empty() && data != 0xaa)
+	if (!m_packet_count && data != 0xaa)
 		return;
 
-	m_packet.push_back(data);
+	m_packet[m_packet_count++] = data;
 
-	if (m_packet.size() >= 3 && m_packet.size() == size_t(m_packet[2]) + 4)
+	// the length byte allows at most 255 data bytes, so a packet fits
+	if (m_packet_count >= 3 && m_packet_count == m_packet[2] + 4)
 	{
 		u8 sum = 0;
-		for (size_t i = 0; i < m_packet.size() - 1; i++)
+		for (int i = 0; i < m_packet_count - 1; i++)
 			sum += m_packet[i];
 
-		if (sum == m_packet.back())
+		if (sum == m_packet[m_packet_count - 1])
 			process_packet();
 		else
 			LOGCMD("checksum error on command %02x\n", m_packet[1]);
 
-		m_packet.clear();
+		m_packet_count = 0;
 	}
+}
+
+// queue a reply packet and its checksum behind any reply still being sent
+void serial_cocomp3_device::queue_reply(u8 const *packet, u8 length)
+{
+	if (u32(m_reply_head + m_reply_count + length + 1) > m_reply.size())
+	{
+		std::copy_n(m_reply.begin() + m_reply_head, m_reply_count, m_reply.begin());
+		m_reply_head = 0;
+		if (u32(m_reply_count + length + 1) > m_reply.size())
+		{
+			logerror("reply to command %02x dropped: %d bytes still unsent\n", packet[1], m_reply_count);
+			return;
+		}
+	}
+	u8 sum = 0;
+	for (int i = 0; i < length; i++)
+	{
+		m_reply[m_reply_head + m_reply_count++] = packet[i];
+		sum += packet[i];
+	}
+	m_reply[m_reply_head + m_reply_count++] = sum;
+	send_reply_packet();
 }
 
 void serial_cocomp3_device::reply_byte(u8 cmd, u8 data)
 {
 	u8 const packet[] = { 0xaa, cmd, 0x01, data };
-	u8 sum = 0;
-	for (u8 b : packet)
-	{
-		m_reply.push_back(b);
-		sum += b;
-	}
-	m_reply.push_back(sum);
-	send_reply_packet();
+	queue_reply(packet, std::size(packet));
 }
 
 void serial_cocomp3_device::reply_word(u8 cmd, u16 data)
 {
 	u8 const packet[] = { 0xaa, cmd, 0x02, u8(data >> 8), u8(data) };
-	u8 sum = 0;
-	for (u8 b : packet)
-	{
-		m_reply.push_back(b);
-		sum += b;
-	}
-	m_reply.push_back(sum);
-	send_reply_packet();
+	queue_reply(packet, std::size(packet));
 }
 
 void serial_cocomp3_device::send_reply_packet()
@@ -869,10 +975,9 @@ void serial_cocomp3_device::send_reply_packet()
 	{
 		// hardware: while a WAV of 32 kHz or more plays, replies are cut short
 		// (AA, AA 01, AA 01 01 ... were seen)
-		size_t const keep = 1 + machine().rand() % 4;
-		LOGCMD("busy playing WAV: reply cut to %d bytes\n", int(keep));
-		while (m_reply.size() > keep)
-			m_reply.pop_back();
+		u16 const keep = 1 + machine().rand() % 4;
+		LOGCMD("busy playing WAV: reply cut to %d bytes\n", keep);
+		m_reply_count = std::min(m_reply_count, keep);
 	}
 	attotime const now = machine().time();
 	m_reply_timer->adjust((m_hold_until > now) ? (m_hold_until - now) : attotime::zero);
@@ -915,8 +1020,8 @@ void serial_cocomp3_device::process_packet()
 		}
 		else if (m_status == STATUS_STOP)
 			play_track(std::max(m_track, 0));
-		else if (!m_combination.empty())
-			m_combination.clear();  // hardware: the current file finishes, then single-stop rules
+		else if (m_combination_count)
+			m_combination_count = 0;    // hardware: the current file finishes, then single-stop rules
 		break;
 
 	case 0x03: // pause
@@ -932,7 +1037,7 @@ void serial_cocomp3_device::process_packet()
 	case 0x04: // stop
 		LOGCMD("stop\n");
 		m_interlude = false;
-		m_combination.clear();
+		m_combination_count = 0;
 		stop(CD_STOP_DELAY);
 		break;
 
@@ -1112,10 +1217,10 @@ void serial_cocomp3_device::process_packet()
 	// The names are sent as ASCII pairs; binary track numbers play nothing.
 	case 0x1b: // combination play: two-character names of files in the ZH folder
 		LOGCMD("combination play\n");
-		if (m_combination.empty())
+		if (!m_combination_count)
 			m_comb_resume = (m_status == STATUS_PLAY) ? position{ m_track, play_pos() } : position{};
-		m_combination.clear();
-		for (int i = 0; i + 1 < len; i += 2)
+		m_combination_count = 0;
+		for (int i = 0; i + 1 < len && m_combination_count < std::size(m_combination); i += 2)
 		{
 			std::string const want{ char(data[i]), char(data[i + 1]) };
 			for (int t = 0; t < count; t++)
@@ -1123,21 +1228,21 @@ void serial_cocomp3_device::process_packet()
 				std::string const &p = m_tracks[t].short_path;
 				if (p.size() > 4 && p.compare(0, 4, "/ZH/") == 0 && p.compare(4, 2, want) == 0 && p[6] == '.')
 				{
-					m_combination.push_back(t);
+					m_combination[m_combination_count++] = t;
 					break;
 				}
 			}
 		}
 		m_combination_pos = 0;
-		if (!m_combination.empty())
+		if (m_combination_count)
 			start_track(m_combination[0]);
 		break;
 
 	case 0x1c: // end combination play, back to what played before (UART guide)
 		LOGCMD("end combination play\n");
-		if (!m_combination.empty())
+		if (m_combination_count)
 		{
-			m_combination.clear();
+			m_combination_count = 0;
 			if (!start_track(m_comb_resume.track, m_comb_resume.file_pos))
 				stop();
 		}
@@ -1355,9 +1460,14 @@ bool serial_cocomp3_device::busy() const
 
 void serial_cocomp3_device::stop(attotime cd_delay)
 {
+	stop_playback();
+	set_dcd_playing(false, cd_delay);
+}
+
+void serial_cocomp3_device::stop_playback()
+{
 	m_status = STATUS_STOP;
 	m_lead_in = 0;
-	set_dcd_playing(false, cd_delay);
 	m_file.clear();
 	m_file_pos = 0;
 	m_window_count = 0;
@@ -1374,7 +1484,7 @@ bool serial_cocomp3_device::load_track(int index, std::vector<u8> &data)
 }
 
 // Start a track without touching loop, interlude or combination state.
-bool serial_cocomp3_device::start_track(int index, size_t file_pos)
+bool serial_cocomp3_device::start_track(int index, u64 file_pos)
 {
 	stop();
 	if (index < 0 || index >= int(m_tracks.size()))
@@ -1391,11 +1501,11 @@ bool serial_cocomp3_device::start_track(int index, size_t file_pos)
 	m_track = index;
 	m_is_wav = parse_wav();
 	if (!m_is_wav)
-		m_file_pos = std::min(file_pos, m_file.size());
+		m_file_pos = std::min<u64>(file_pos, m_file.size());
 	else if (file_pos > m_file_pos && m_wav_align)
 	{
 		// resume on a sample-frame boundary
-		size_t const start = m_file_pos;
+		u64 const start = m_file_pos;
 		m_file_pos = start + (std::min(file_pos, m_wav_end) - start) / m_wav_align * m_wav_align;
 	}
 	m_status = STATUS_PLAY;
@@ -1408,7 +1518,7 @@ bool serial_cocomp3_device::start_track(int index, size_t file_pos)
 bool serial_cocomp3_device::play_track(int index)
 {
 	m_interlude = false;
-	m_combination.clear();
+	m_combination_count = 0;
 	m_cycles_done = 0;
 	if (!start_track(index))
 	{
@@ -1431,12 +1541,12 @@ void serial_cocomp3_device::track_finished()
 		return;
 	}
 
-	if (!m_combination.empty())
+	if (m_combination_count)
 	{
-		if (++m_combination_pos < m_combination.size() && start_track(m_combination[m_combination_pos]))
+		if (++m_combination_pos < m_combination_count && start_track(m_combination[m_combination_pos]))
 			return;
 		// hardware: a combination started over a playing track returns to it
-		m_combination.clear();
+		m_combination_count = 0;
 		if (!start_track(m_comb_resume.track, m_comb_resume.file_pos))
 			stop();
 		return;
@@ -1503,10 +1613,10 @@ void serial_cocomp3_device::track_finished()
 
 bool serial_cocomp3_device::fill_window()
 {
-	size_t const count = std::min(m_window.size() - m_window_count, m_file.size() - m_file_pos);
+	u64 const count = std::min<u64>(m_window.size() - m_window_count, m_file.size() - m_file_pos);
 	std::copy_n(m_file.begin() + m_file_pos, count, m_window.begin() + m_window_count);
 	m_file_pos += count;
-	m_window_count += count;
+	m_window_count += s32(count);
 	return count != 0;
 }
 
@@ -1525,7 +1635,7 @@ bool serial_cocomp3_device::decode_mp3_frame()
 			return false;
 
 		int pos = 0, rate = 0, channels = 0;
-		size_t const window_start = m_file_pos - m_window_count;
+		u64 const window_start = m_file_pos - m_window_count;
 		bool const ok = m_decoder->decode_buffer(pos, m_window_count, m_samples.data(), m_sample_count, rate, channels);
 
 		if (ok && m_sample_count > 0)
@@ -1603,7 +1713,7 @@ bool serial_cocomp3_device::parse_wav()
 				return true;    // treat as WAV, plays nothing
 			}
 			m_file_pos = body;
-			m_wav_end = std::min<size_t>(body + size, m_file.size());
+			m_wav_end = std::min<u64>(body + size, m_file.size());
 			if (int(m_wav_rate) != m_sample_rate)
 			{
 				m_sample_rate = m_wav_rate;
@@ -1657,10 +1767,10 @@ bool serial_cocomp3_device::decode_wav_frame()
 
 // where an interrupted track resumes: the audio being heard now, not the
 // decoder's read-ahead
-size_t serial_cocomp3_device::play_pos() const
+u64 serial_cocomp3_device::play_pos() const
 {
 	if (m_is_wav)
-		return m_file_pos - size_t(m_sample_count - m_sample_index) * m_wav_align;
+		return m_file_pos - u64(m_sample_count - m_sample_index) * m_wav_align;
 	return m_sample_count ? m_frame_pos : m_file_pos;
 }
 
