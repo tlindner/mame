@@ -114,6 +114,11 @@
 static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 40;
 static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 48;
 
+// HS is low for 88 pixel clocks, ending at our scanline boundary.  Craig
+// Allsop's GIME video and sync tests time PIA HS edges, field sync, VBORD and
+// the line-rate timer against this falling edge.
+static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = 88;
+
 #define LOG_INT_MASKING (1U <<  1)
 #define LOG_GIME        (1U <<  2)
 #define LOG_TIMER       (1U <<  3)
@@ -1376,8 +1381,21 @@ attotime gime_device::field_sync_delay()
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
 	const bool high_resolution = !m_legacy_video && (m_gime_registers[0x09] & 0x10);
 	const int pixel_clocks = (wide ? 161 : 225) + (high_resolution ? 2 : 0);
-	return clocks_to_attotime(pixel_clocks * 2 - 16 * 8);
+	return clocks_to_attotime((pixel_clocks - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2);
 }
+
+
+
+//-------------------------------------------------
+//  horizontal_sync_off_time - HS falls this long
+//  after the scanline boundary that precedes it
+//-------------------------------------------------
+
+attotime gime_device::horizontal_sync_off_time()
+{
+	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2);
+}
+
 
 TIMER_CALLBACK_MEMBER(gime_device::vertical_border_interrupt)
 {

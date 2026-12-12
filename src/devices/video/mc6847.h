@@ -455,6 +455,7 @@ protected:
 	bool is_bottom_pal_padding_line(int scanline) const;
 	bool is_pal_padding_line(int scanline) const;
 	virtual attotime field_sync_delay();
+	virtual attotime horizontal_sync_off_time();
 
 private:
 	enum scanline_zone
