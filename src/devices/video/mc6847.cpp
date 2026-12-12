@@ -233,7 +233,7 @@ void mc6847_friend_device::device_start()
 	m_fsync_timer = timer_alloc(FUNC(mc6847_friend_device::change_field_sync), this);
 
 	m_hsync_on_timer->adjust(clocks_to_attotime(TIMER_HSYNC_ON_TIME * m_divider), 1, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
-	m_hsync_off_timer->adjust(clocks_to_attotime(TIMER_HSYNC_OFF_TIME * m_divider), 0, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
+	m_hsync_off_timer->adjust(horizontal_sync_off_time(), 0, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
 
 	m_top_border_scanlines = 0;
 	m_body_scanlines = 0;
@@ -335,6 +335,17 @@ void mc6847_friend_device::update_field_sync_timer()
 attotime mc6847_friend_device::field_sync_delay()
 {
 	return clocks_to_attotime(TIMER_FSYNC_TIME * m_divider);
+}
+
+
+//-------------------------------------------------
+//  horizontal_sync_off_time - time from start
+//  of a period to HS falling
+//-------------------------------------------------
+
+attotime mc6847_friend_device::horizontal_sync_off_time()
+{
+	return clocks_to_attotime(TIMER_HSYNC_OFF_TIME * m_divider);
 }
 
 
