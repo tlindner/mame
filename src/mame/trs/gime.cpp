@@ -114,10 +114,15 @@
 static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 40;
 static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 48;
 
-// HS is low for 88 pixel clocks, ending at our scanline boundary.  Craig
-// Allsop's GIME video and sync tests time PIA HS edges, field sync, VBORD and
-// the line-rate timer against this falling edge.
-static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = 88;
+// HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
+// scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
+// edges, field sync, VBORD and the line-rate timer against this falling edge.
+static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
+
+// The PIA sees HS fall a pixel clock after the GIME counts it.  On the 1987
+// GIME the edge lands on a CPU cycle boundary, and Craig Allsop's tests need
+// the PIA to see it in the next cycle but the timer to count it in this one.
+static constexpr int GIME_HSYNC_PIA_DELAY_PIXEL_CLOCKS = 1;
 
 // VDG clocks of active video in 32- and 40-byte modes
 static constexpr int GIME_ACTIVE_VIDEO_CLOCKS = 128;
@@ -1415,23 +1420,25 @@ attotime gime_device::field_sync_delay()
 	// Field sync and VBORD share a horizontal timing point on GIME.
 	// VBORD occurs near the left border, after HS rises, rather than at
 	// the scanline boundary.  The 1986 GIME offset from HS falling is
-	// 161/225 pixel clocks in 40/32-column modes (two more at high resolution).
+	// 161/225 pixel clocks in 40/32-column modes; the 1987 GIME's is 137 in
+	// both.  Both are two more at high resolution.
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
 	const bool high_resolution = !m_legacy_video && (m_gime_registers[0x09] & 0x10);
-	const int pixel_clocks = (wide ? 161 : 225) + (high_resolution ? 2 : 0);
+	const int pixel_clocks = (GIME_TYPE_1987 ? 137 : wide ? 161 : 225) + (high_resolution ? 2 : 0);
 	return clocks_to_attotime((pixel_clocks - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2);
 }
 
 
 
 //-------------------------------------------------
-//  horizontal_sync_off_time - HS falls this long
-//  after the scanline boundary that precedes it
+//  horizontal_sync_off_time - the PIA sees HS
+//  fall this long after the scanline boundary
+//  that precedes it
 //-------------------------------------------------
 
 attotime gime_device::horizontal_sync_off_time()
 {
-	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2);
+	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_HSYNC_PIA_DELAY_PIXEL_CLOCKS) * 2);
 }
 
 
