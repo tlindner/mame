@@ -119,6 +119,10 @@ static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 48;
 // the line-rate timer against this falling edge.
 static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = 88;
 
+// VDG clocks of active video in 32- and 40-byte modes
+static constexpr int GIME_ACTIVE_VIDEO_CLOCKS = 128;
+static constexpr int GIME_WIDE_ACTIVE_VIDEO_CLOCKS = 160;
+
 #define LOG_INT_MASKING (1U <<  1)
 #define LOG_GIME        (1U <<  2)
 #define LOG_TIMER       (1U <<  3)
@@ -217,6 +221,7 @@ void gime_device::device_start()
 	// allocate timer
 	m_gime_clock_timer = timer_alloc(FUNC(gime_device::timer_elapsed), this);
 	m_vertical_border_timer = timer_alloc(FUNC(gime_device::vertical_border_interrupt), this);
+	m_horizontal_border_timer = timer_alloc(FUNC(gime_device::horizontal_border_interrupt), this);
 
 	// setup banks
 	assert(std::size(m_read_banks) == std::size(m_write_banks));
@@ -455,8 +460,13 @@ ioport_constructor gime_device::device_input_ports() const
 //  point, would flag an interrupt.  At this point, the timer starts back up
 //  again.
 //
-//  I am deducing that the timer interrupt line was asserted if the timer was
-//  zero and unasserted if the timer was non-zero.
+//  Writing $FF94 (or changing TINS) loads the timer, which then counts down
+//  and flags an interrupt when it passes zero, on the value plus one'th tick.
+//  The 1986 GIME spends one more tick reloading, so after that the interrupt
+//  comes every value plus two ticks; the 1987 GIME every value plus one.  The
+//  slow timer ticks when HS falls; the fast timer ticks every eight master
+//  clocks.  A value of zero stops the timer.  Craig Allsop's GIME video and
+//  sync tests (group 3) check all of this to the CPU cycle.
 //
 //  Most CoCo 3 docs, including the specs that Tandy released, say that the
 //  high speed timer is 70ns (half of the speed of the main clock crystal).
@@ -507,8 +517,9 @@ const char *gime_device::timer_type_string()
 
 TIMER_CALLBACK_MEMBER(gime_device::timer_elapsed)
 {
-	/* reset the timer; give her another run! */
-	reset_timer();
+	// the counter reloads from the timer registers and keeps going; the
+	// 1986 GIME takes one extra tick to reload
+	schedule_timer(m_timer_value + (GIME_TYPE_1987 ? 1 : 2));
 
 	/* change the blinking value - note that we don't have to use update_value() */
 	m_is_blinking = !m_is_blinking;
@@ -528,32 +539,49 @@ void gime_device::reset_timer()
 {
 	/* value is from 0-4095 */
 	m_timer_value = ((m_gime_registers[0x04] & 0x0f) << 8) | m_gime_registers[0x05];
+	schedule_timer(m_timer_value + 1);
 
-	/* depending on the GIME type, canonicalize the value */
-	if (m_timer_value > 0)
+	LOGTIMER("%s: reset_timer(): timer_type=%s value=%d\n", describe_context(), timer_type_string(), m_timer_value);
+}
+
+
+
+//-------------------------------------------------
+//  schedule_timer - fire the timer interrupt on
+//  the given timer tick after now
+//-------------------------------------------------
+
+void gime_device::schedule_timer(int ticks)
+{
+	// a timer value of zero stops the timer
+	if (m_timer_value == 0)
 	{
-		if (GIME_TYPE_1987)
-			m_timer_value += 1; /* the 1987 GIME reset to the value plus one */
-		else
-			m_timer_value += 2; /* the 1986 GIME reset to the value plus two */
+		m_gime_clock_timer->adjust(attotime::never);
+		return;
+	}
 
-		if (timer_type() == GIME_TIMER_63USEC)
-		{
-			// master clock divided by 8, divided by 228, divided by 2
-			m_gime_clock_timer->adjust(attotime::from_hz(clock()) * 3648 * m_timer_value / 2);
-		}
-		else
-		{
-			// master clock divided by 8, divided by 2
-			m_gime_clock_timer->adjust(attotime::from_hz(clock()) * 16 * m_timer_value / 2);
-		}
+	if (timer_type() == GIME_TIMER_279NSEC)
+	{
+		// fast ticks come every eight master clocks
+		m_gime_clock_timer->adjust(clocks_to_attotime(ticks * 8));
 	}
 	else
 	{
-		m_gime_clock_timer->adjust(attotime::never);
-	}
+		// slow ticks come once a scanline, when HS falls
+		const int period = 228 * 8;
+		const int phase = period - GIME_HSYNC_LOW_PIXEL_CLOCKS * 2;
 
-	LOGTIMER("%s: reset_timer(): timer_type=%s value=%d\n", describe_context(), timer_type_string(), m_timer_value);
+		// master clocks since the scanline boundary, rounded to the nearest
+		const attotime since = machine().time() - scanline_start_time();
+		const int clocks = int(attotime_to_clocks(since + clocks_to_attotime(1) / 2));
+
+		// the first tick is the next HS fall strictly after now
+		int first = (phase - clocks) % period;
+		if (first <= 0)
+			first += period;
+
+		m_gime_clock_timer->adjust(clocks_to_attotime(first + (ticks - 1) * period));
+	}
 }
 
 
@@ -950,19 +978,14 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				(data & 0x02) ? "EI1 " : "",
 				(data & 0x01) ? "EI0 " : "");
 
-			// While normally interrupts are acknowledged by reading from this
-			// register and not writing to it, the act of disabling these interrupts
-			// has the exact same effect
+			// Interrupts are acknowledged by reading this register.  Writing
+			// it leaves pending interrupts alone, even ones being disabled;
+			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Kudos to Glen Hewlett for identifying this problem
-			change_gime_irq(m_irq & data);
-
-			// special case timer reset value of zero
-			if (m_timer_value == 0 && (xorval & INTERRUPT_TMR ))
-			{
-				set_interrupt_value(INTERRUPT_TMR, true);
-				set_interrupt_value(INTERRUPT_TMR, false);
-			}
+			// Enabling the timer interrupt while the timer is stopped at
+			// zero flags it straight away.
+			if (m_timer_value == 0 && (xorval & data & INTERRUPT_TMR))
+				change_gime_irq(m_irq | INTERRUPT_TMR);
 			break;
 
 		case 0x03:
@@ -984,19 +1007,14 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				(data & 0x02) ? "EI1 " : "",
 				(data & 0x01) ? "EI0 " : "");
 
-			// While normally interrupts are acknowledged by reading from this
-			// register and not writing to it, the act of disabling these interrupts
-			// has the exact same effect
+			// Interrupts are acknowledged by reading this register.  Writing
+			// it leaves pending interrupts alone, even ones being disabled;
+			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Kudos to Glen Hewlett for identifying this problem
-			change_gime_firq(m_firq & data);
-
-			// Special case timer reset value of zero
-			if (m_timer_value == 0 && (xorval & INTERRUPT_TMR))
-			{
-				set_interrupt_value(INTERRUPT_TMR, true);
-				set_interrupt_value(INTERRUPT_TMR, false);
-			}
+			// Enabling the timer interrupt while the timer is stopped at
+			// zero flags it straight away.
+			if (m_timer_value == 0 && (xorval & data & INTERRUPT_TMR))
+				change_gime_firq(m_firq | INTERRUPT_TMR);
 
 			break;
 
@@ -1353,7 +1371,27 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 		m_horizontal_offset_latched = false;
 	}
 
-	set_interrupt_value(INTERRUPT_HBORD, (bool)param);
+	// HBORD fires where the right border starts, at the end of the
+	// active area (or where it would be on border lines)
+	if (param)
+	{
+		const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
+		const int active_clock = (m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK) - (wide ? 16 : 0);
+		const int active_clocks = wide ? GIME_WIDE_ACTIVE_VIDEO_CLOCKS : GIME_ACTIVE_VIDEO_CLOCKS;
+		m_horizontal_border_timer->adjust(clocks_to_attotime((active_clock + active_clocks) * 8));
+	}
+}
+
+
+
+//-------------------------------------------------
+//  horizontal_border_interrupt
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
+{
+	set_interrupt_value(INTERRUPT_HBORD, true);
+	set_interrupt_value(INTERRUPT_HBORD, false);
 }
 
 

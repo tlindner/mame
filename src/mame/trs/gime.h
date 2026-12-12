@@ -181,6 +181,7 @@ protected:
 	required_device<ram_device> m_ram;
 	emu_timer *                 m_gime_clock_timer;
 	emu_timer *                 m_vertical_border_timer;
+	emu_timer *                 m_horizontal_border_timer;
 	required_device<cococart_slot_device> m_cart_device;
 	memory_bank *               m_read_banks[9];
 	memory_bank *               m_write_banks[9];
@@ -235,7 +236,9 @@ protected:
 	timer_type_t timer_type();
 	const char *timer_type_string();
 	void reset_timer();
+	void schedule_timer(int ticks);
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
+	TIMER_CALLBACK_MEMBER(horizontal_border_interrupt);
 	TIMER_CALLBACK_MEMBER(vertical_border_interrupt);
 
 	// video
