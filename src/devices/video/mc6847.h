@@ -457,6 +457,9 @@ protected:
 	virtual attotime field_sync_delay();
 	virtual attotime horizontal_sync_off_time();
 
+	// time of the most recent scanline boundary (HS rising)
+	attotime scanline_start_time() const { return m_hsync_on_timer->start(); }
+
 private:
 	enum scanline_zone
 	{
