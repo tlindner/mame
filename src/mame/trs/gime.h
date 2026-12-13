@@ -155,6 +155,8 @@ protected:
 	uint8_t                     m_interrupt_value;
 	uint8_t                     m_irq;
 	uint8_t                     m_firq;
+	uint8_t                     m_irq_events;
+	uint8_t                     m_firq_events;
 	uint16_t                    m_timer_value;
 	bool                        m_is_blinking;
 	bool                        m_composite_phase_invert;
