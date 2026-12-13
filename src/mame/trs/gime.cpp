@@ -109,10 +109,11 @@
 
 // Active-video offsets from HS rise, in VDG clocks.  The legacy offset
 // matches a real CoCo 3's capture of Dragon Fire's mid-line CSS changes at
-// the castle window edges; the native offset aligns Sock Master's DRIVE
-// demo's border changes with the left edge.
+// the castle window edges; the native offset matches real 1986 and 1987
+// GIMEs' captures of Luc Dion's GIMETST1, whose title screen changes the
+// palette six times a line.
 static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 40;
-static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 48;
+static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 42;
 
 // HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
 // scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
