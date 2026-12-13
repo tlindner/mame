@@ -293,6 +293,7 @@ protected:
 	virtual void new_frame();
 	virtual TIMER_CALLBACK_MEMBER(horizontal_sync_changed);
 	virtual void field_sync_changed(bool line);
+	virtual void enter_body();
 	virtual void enter_bottom_border();
 	virtual void record_border_scanline(uint16_t physical_scanline);
 	virtual void record_partial_border_scanline(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock) { record_border_scanline(physical_scanline); }

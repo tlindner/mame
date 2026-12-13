@@ -1361,8 +1361,6 @@ void gime_device::new_frame()
 	/* latch in legacy video value */
 	bool legacy_video_changed = update_value(&m_legacy_video, m_gime_registers[0] & 0x80 ? true : false);
 
-	/* latch in the video position */
-	m_video_position = get_video_base();
 	m_scanline_pitch = 0;
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
@@ -1415,6 +1413,21 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
 {
 	set_interrupt_value(INTERRUPT_HBORD, true);
 	set_interrupt_value(INTERRUPT_HBORD, false);
+}
+
+
+
+//-------------------------------------------------
+//  enter_body
+//-------------------------------------------------
+
+void gime_device::enter_body()
+{
+	// The start address is latched as the first line of the active area
+	// begins, not at the start of the frame.  Luc Dion's GIMETST1 points
+	// $FF9D at other memory through vertical blanking and most of the top
+	// border and restores it a few lines before the picture.
+	m_video_position = get_video_base();
 }
 
 

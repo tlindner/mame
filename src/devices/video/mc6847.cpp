@@ -503,6 +503,7 @@ inline void mc6847_friend_device::next_scanline()
 		/* we're now into the body */
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_BODY;
+		enter_body();
 	}
 	else if ((m_logical_scanline_zone == SCANLINE_ZONE_BODY)
 		&& (m_physical_scanline >= uint32_t(m_top_border_scanlines) + m_body_scanlines))
@@ -588,6 +589,15 @@ void mc6847_friend_device::field_sync_changed(bool line)
 {
 }
 
+
+
+//-------------------------------------------------
+//  enter_body
+//-------------------------------------------------
+
+void mc6847_friend_device::enter_body()
+{
+}
 
 
 //-------------------------------------------------
