@@ -222,6 +222,8 @@ void gime_device::device_start()
 	m_interrupt_value = 0x00;
 	m_irq = 0x00;
 	m_firq = 0x00;
+	m_irq_events = 0x00;
+	m_firq_events = 0x00;
 
 	// allocate timer
 	m_gime_clock_timer = timer_alloc(FUNC(gime_device::timer_elapsed), this);
@@ -258,6 +260,8 @@ void gime_device::device_start()
 	save_item(NAME(m_interrupt_value));
 	save_item(NAME(m_irq));
 	save_item(NAME(m_firq));
+	save_item(NAME(m_irq_events));
+	save_item(NAME(m_firq_events));
 	save_item(NAME(m_timer_value));
 	save_item(NAME(m_is_blinking));
 	save_item(NAME(m_palette_rotated));
@@ -392,6 +396,8 @@ void gime_device::device_reset()
 	m_interrupt_value = 0x00;
 	m_irq = 0x00;
 	m_firq = 0x00;
+	m_irq_events = 0x00;
+	m_firq_events = 0x00;
 	m_is_blinking = false;
 	m_vertical_border_timer->adjust(attotime::never);
 
@@ -794,11 +800,13 @@ inline uint8_t gime_device::read_gime_register(offs_t offset)
 	{
 		case 2: // $FF92 - read pending IRQs
 			result = m_irq;
+			m_irq_events = 0x00;
 			change_gime_irq(0x00);
 			break;
 
 		case 3: // $FF93 - read pending FIRQs
 			result = m_firq;
+			m_firq_events = 0x00;
 			change_gime_firq(0x00);
 			break;
 
@@ -987,8 +995,11 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			// it leaves pending interrupts alone, even ones being disabled;
 			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Enabling the timer interrupt while the timer is stopped at
-			// zero flags it straight away.
+			// Enabling an interrupt whose event has happened since this
+			// register was last read flags it straight away, as does enabling
+			// the timer interrupt while the timer is stopped at zero.  Luc
+			// Dion's GIMETST1 relies on the first to take a VBORD FIRQ.
+			change_gime_irq(m_irq | (m_irq_events & xorval & data));
 			if (m_timer_value == 0 && (xorval & data & INTERRUPT_TMR))
 				change_gime_irq(m_irq | INTERRUPT_TMR);
 			break;
@@ -1016,8 +1027,11 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			// it leaves pending interrupts alone, even ones being disabled;
 			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Enabling the timer interrupt while the timer is stopped at
-			// zero flags it straight away.
+			// Enabling an interrupt whose event has happened since this
+			// register was last read flags it straight away, as does enabling
+			// the timer interrupt while the timer is stopped at zero.  Luc
+			// Dion's GIMETST1 relies on the first to take a VBORD FIRQ.
+			change_gime_firq(m_firq | (m_firq_events & xorval & data));
 			if (m_timer_value == 0 && (xorval & data & INTERRUPT_TMR))
 				change_gime_firq(m_firq | INTERRUPT_TMR);
 
@@ -1244,6 +1258,10 @@ inline void gime_device::write_sam_register(offs_t offset)
 
 void gime_device::interrupt_rising_edge(uint8_t interrupt)
 {
+	// remember the event even if it is disabled
+	m_irq_events |= interrupt;
+	m_firq_events |= interrupt;
+
 	// evaluate IRQ
 	if (m_gime_registers[0x02] & interrupt)
 		change_gime_irq(m_irq | interrupt);
