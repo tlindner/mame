@@ -83,6 +83,7 @@ protected:
 	virtual const tiny_rom_entry *device_rom_region() const override ATTR_COLD;
 	virtual void new_frame() override;
 	virtual TIMER_CALLBACK_MEMBER(horizontal_sync_changed) override;
+	virtual void enter_body() override;
 	virtual void enter_bottom_border() override;
 	virtual attotime field_sync_delay() override;
 	virtual attotime horizontal_sync_off_time() override;
