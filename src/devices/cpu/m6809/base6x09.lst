@@ -467,20 +467,12 @@ DAA:
 
 ORCC:
 	m_cc |= read_operand();
-	if(!hd6309_native_mode())
-	{
-		@dummy_read_opcode_arg(0);
-		;
-	}
+	@dummy_read_opcode_arg(0);
 	return;
 
 ANDCC:
 	m_cc &= read_operand();
-	if(!hd6309_native_mode())
-	{
-		@dummy_read_opcode_arg(0);
-		;
-	}
+	@dummy_read_opcode_arg(0);
 	return;
 
 SEX:

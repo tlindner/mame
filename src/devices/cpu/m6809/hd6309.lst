@@ -2,11 +2,16 @@
 // copyright-holders:Nathan Woods
 MAIN:
 	// check interrupt lines
-	switch(get_pending_interrupt())
+	m_ea.w = get_pending_interrupt();
+	if (m_ea.w != 0)
 	{
-		case VECTOR_NMI:    goto NMI;
-		case VECTOR_FIRQ:   goto FIRQ;
-		case VECTOR_IRQ:    goto IRQ;
+		// native mode has one more dead cycle before stacking
+		if(hd6309_native_mode())
+		{
+			@dummy_vma(1);
+			;
+		}
+		goto TAKE_INTERRUPT;
 	}
 
 	// debugger hook
@@ -878,8 +883,15 @@ TIM:
 	@m_temp.b.l = read_operand();
 	m_cc &= ~CC_V;
 	m_temp.b.l = set_flags(CC_NZ, (uint8_t)0, m_temp.b.l, m_temp.b.l & m_temp_im);
-	@eat(2); // this is just a guess
 	return;
+
+TAKE_INTERRUPT:
+	switch(m_ea.w)
+	{
+		case VECTOR_NMI:    goto NMI;
+		case VECTOR_FIRQ:   goto FIRQ;
+		default:            goto IRQ;
+	}
 
 TFM:
 	// The TFM instruction takes up 6 CPU cycles, plus 3 CPU cycles
@@ -893,17 +905,21 @@ TFM:
 	// was abortable, so we now have a get_pending_interrupt() call
 	// here.
 	//
-	// Lastly, I have no information on the precise sub-instruction timing
-	// here; the timings of the reads and writes are really just a guess.
+	// Bus captures in hoglet67's 6809Decoder show that the six cycles all
+	// come before the first byte, so an interrupted transfer spends them
+	// again when it resumes.
 	@m_temp.b.l = read_opcode_arg();
+	@eat(3);
 
 	while (m_q.r.w != 0x0000)
 	{
 		// TFM is abortable - we need to check for a pending interrupt
-		if (get_pending_interrupt() != 0)
+		m_ea.w = get_pending_interrupt();
+		if (m_ea.w != 0)
 		{
+			// the captures also show no extra dead cycle in native mode
 			m_pc.w -= 3;
-			return;
+			goto TAKE_INTERRUPT;
 		}
 
 		if (!tfr_read(m_opcode, m_temp.b.l, m_temp.b.h))
@@ -916,9 +932,6 @@ TFM:
 
 		m_q.r.w--;
 	}
-
-	// Not sure if this sub instruction timing is accurate either
-	@eat(3);
 	return;
 
 COM16:
@@ -982,7 +995,7 @@ PSHSW:
 
 PULSW:
 	m_temp.w = 0x300;
-	eat(2);
+	eat(1);
 	set_regop16(m_s);
 	goto PULL_REGISTERS;
 
@@ -994,7 +1007,7 @@ PSHUW:
 
 PULUW:
 	m_temp.w = 0x300;
-	eat(2);
+	eat(1);
 	set_regop16(m_u);
 	goto PULL_REGISTERS;
 
