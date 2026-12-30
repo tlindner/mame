@@ -160,8 +160,10 @@ static constexpr int GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS = 6;
 // than the above, from real captures of Luc Dion's GIMETORT.
 static constexpr int GIME_COLOR_CHANGE_DELAY = 2;
 
-// A $FF99 write within active video changes the resolution this many pixels (at
-// 640 across) later than the above, from the same captures.
+// $FF98 and $FF99 writes within active video change the mode and resolution this
+// many pixels (at 640 across) later than the above, from real captures of ROWTEST
+// and GIMETORT.
+static constexpr int GIME_MODE_CHANGE_DELAY = 3;
 static constexpr int GIME_RESOLUTION_CHANGE_DELAY = GIME_TYPE_1987 ? 3 : 2;
 
 // HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
@@ -1199,7 +1201,7 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				update_composite_palette();
 			}
 			if (xorval & 0x80)
-				add_resolution_change();
+				add_resolution_change(GIME_MODE_CHANGE_DELAY);
 
 			break;
 
@@ -1220,7 +1222,7 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			if (xorval & 0x60)
 				update_geometry();
 			if (xorval & 0x1b)
-				add_resolution_change();
+				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
 			break;
 
 		case 0x0a:
@@ -2271,13 +2273,13 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 //  active video
 //-------------------------------------------------
 
-void gime_device::add_resolution_change()
+void gime_device::add_resolution_change(int delay)
 {
 	if (m_legacy_video || !m_horizontal_offset_latched || m_resolution_change_count >= MAX_RESOLUTION_CHANGES)
 		return;
 
 	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
-	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_RESOLUTION_CHANGE_DELAY;
+	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + delay;
 	change.m_ff98_value = m_gime_registers[0x08];
 	change.m_ff99_value = m_gime_registers[0x09];
 }
@@ -2298,7 +2300,7 @@ void gime_device::add_resolution_change()
 //  repeat, skip or mix data.  This timing follows
 //  Luc Dion's GIME Twins (see CREDITS above); it
 //  matches real 1986 and 1987 GIMEs' captures of
-//  his GIMETORT.
+//  his GIMETORT, and of ROWTEST.
 //-------------------------------------------------
 
 void gime_device::record_resolution_changes(uint16_t physical_scanline)
@@ -2333,8 +2335,10 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 
 	bool graphics = false, attributes = false;
 	int row_size = 0, load_rate = 0, depth = 0, dot_shift = 0, underline = -1;
+	uint8_t current_ff99 = 0;
 	const auto set_resolution = [&] (uint8_t ff98, uint8_t ff99)
 	{
+		current_ff99 = ff99;
 		graphics = ff98 & 0x80;
 		attributes = !graphics && (ff99 & 0x01);
 		if (graphics)
@@ -2374,26 +2378,12 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 	uint8_t held_character = 0;     // text, or the first byte of each two in the largest rows
 	uint8_t shifter = 0, text_shifter = 0, attribute = 0;
 	uint8_t next_color = 0, color = 0;
-	int change = 0;
-	for (int pixel = -LEAD_PIXELS; pixel < MAX_BODY_PIXELS; pixel++)
+
+	// move to the next two bytes when the clock for the row size rises
+	const auto clock_word = [&] (int size, int cell, int phase)
 	{
-		// changes after the picture don't move its end
-		while (change < m_resolution_change_count && pixel < width && m_resolution_changes[change].m_position + (wide ? 64 : 0) <= pixel)
-		{
-			set_resolution(m_resolution_changes[change].m_ff98_value, m_resolution_changes[change].m_ff99_value);
-			change++;
-		}
-
-		const int cell = (pixel + LEAD_PIXELS) / 8 + FIRST_CELL;
-		const int phase = (pixel + LEAD_PIXELS) & 7;
-
-		// text with attributes takes the second byte in the cell after the first
-		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
-			((graphics || attributes) ? held : held_character) = fetched[1];
-
-		// move to the next two bytes
 		bool new_advance;
-		switch (row_size)
+		switch (size)
 		{
 			case 0:     new_advance = BIT(cell, 2);     break;
 			case 1:     new_advance = !BIT(cell, 1);    break;
@@ -2403,6 +2393,37 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 		if (new_advance && !advance)
 			word = (word + 1) & 0x7f;
 		advance = new_advance;
+	};
+
+	int change = 0;
+	for (int pixel = -LEAD_PIXELS; pixel < MAX_BODY_PIXELS; pixel++)
+	{
+		const int cell = (pixel + LEAD_PIXELS) / 8 + FIRST_CELL;
+		const int phase = (pixel + LEAD_PIXELS) & 7;
+
+		// changes after the picture don't move its end
+		while (change < m_resolution_change_count && pixel < width && m_resolution_changes[change].m_position + (wide ? 64 : 0) <= pixel)
+		{
+			// The row size of text depends on two bits of $FF99.  When one
+			// clears as the other sets, both are clear for a moment, which
+			// selects the smaller sizes and can clock the address once more.
+			// ROWTEST shows this on real 1986 and 1987 GIMEs.
+			const resolution_change &next = m_resolution_changes[change++];
+			const bool was_text = !graphics;
+			const uint8_t old_ff99 = current_ff99;
+			set_resolution(next.m_ff98_value, next.m_ff99_value);
+			if (was_text && !graphics && ((old_ff99 ^ current_ff99) & 0x11) == 0x11 && BIT(old_ff99, 4) != BIT(old_ff99, 0))
+			{
+				clock_word(0, cell, phase);
+				clock_word(1, cell, phase);
+			}
+		}
+
+		// text with attributes takes the second byte in the cell after the first
+		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
+			((graphics || attributes) ? held : held_character) = fetched[1];
+
+		clock_word(row_size, cell, phase);
 
 		if (phase == 6)
 		{

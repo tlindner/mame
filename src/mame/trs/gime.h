@@ -316,7 +316,7 @@ protected:
 	template<uint8_t xres, get_data_func get_data, bool record_mode>
 	uint32_t record_scanline_res(int scanline, int32_t start_clock, int32_t end_clock);
 	void record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock);
-	void add_resolution_change();
+	void add_resolution_change(int delay);
 	void record_resolution_changes(uint16_t physical_scanline);
 
 	// rendering sampled graphics
