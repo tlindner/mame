@@ -458,6 +458,7 @@ protected:
 	bool is_pal_padding_line(int scanline) const;
 	virtual attotime field_sync_delay();
 	virtual attotime horizontal_sync_off_time();
+	void adjust_horizontal_sync_off(attotime duration) { m_hsync_off_timer->adjust(duration, 0); }
 	uint16_t scanline_count() const { return m_physical_scanline; }
 
 	// time of the most recent scanline boundary (HS rising)

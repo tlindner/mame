@@ -91,11 +91,13 @@ void coco3_state::machine_start()
 //-------------------------------------------------
 //  cpu_irq_w - drive an interrupt input of the
 //  CPU.  The CPU samples them before a cycle ends,
-//  so one that comes in the second half of a slow
-//  cycle waits for the next.  Craig Allsop's CT3
-//  shows this with the timer on a 1986 GIME and HS
-//  on a 1987 one.  At the fast rate, Luc Dion's
-//  GIMETORT and GIMETST1 show no such wait.
+//  so one that comes in the second half of a cycle
+//  waits for the next.  Craig Allsop's CT3 shows
+//  this at the slow rate, with the timer on a 1986
+//  GIME and HS on a 1987 one.  driedamble's EDGES
+//  shows it at both rates, by when wider dots make
+//  HBORD and HS a cycle later on real GIMEs, and
+//  that it starts just after the middle.
 //-------------------------------------------------
 
 template <unsigned Line>
@@ -109,8 +111,7 @@ void coco3_state::cpu_irq_w(int state)
 		// the CPU has stopped at the start of the cycle in progress
 		const attotime cycle = m_maincpu->cycles_to_attotime(1);
 		const attotime left = m_maincpu->local_time() + cycle - machine().time();
-		const bool slow = m_gime->attotime_to_clocks(cycle) > 24;
-		if (slow && left > attotime::zero && left < (cycle / 2))
+		if (left > attotime::zero && left < (cycle * 9 / 20))
 		{
 			m_late_irq_timer[Line]->adjust(left + m_gime->clocks_to_attotime(1), Line);
 			return;

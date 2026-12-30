@@ -113,9 +113,10 @@
 
     https://github.com/Frozenbeefpie/gime-twins
         GIME Twins, a model of both chips (MIT License).  Used for the row
-        address of both GIMEs and row counter of the 1986 GIME, and for the
-        fetch and shift timing behind mode changes within a scanline, and where the picture
-        starts and ends.
+        address of both GIMEs and row counter of the 1986 GIME, for the fetch
+        and shift timing behind mode changes within a scanline, for where the
+        picture starts and ends, and for how the width of the dots delays HS
+        and HBORD.
 
     GIME Twins credits its equations read from the dies of both chips to
     Stephen Dennis's gime-die project (MIT License), which also confirmed the
@@ -178,12 +179,13 @@ static constexpr int GIME_RESOLUTION_CHANGE_DELAY = GIME_TYPE_1987 ? 3 : 2;
 // edges, field sync, VBORD and the line-rate timer against this falling edge.
 static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
 
-// The GIME counts HS falling and HBORD right on a CPU cycle boundary, but the
-// PIA sees HS fall, and HBORD changes, a pixel clock later, in the next cycle.
-// Craig Allsop's tests need the timer to count HS a cycle before the PIA sees
-// it.  Real 1986 and 1987 GIMEs' captures of ROWTEST, which waits for HS, need
-// the delay on both chips, and Luc Dion's GIMESCAN needs it for HBORD.
-static constexpr int GIME_BORDER_DELAY_PIXEL_CLOCKS = 1;
+// The GIME counts HS falling right on a CPU cycle boundary, but the PIA sees it a
+// pixel clock later, in the next cycle.  Craig Allsop's tests need the timer to
+// count HS a cycle before the PIA sees it, and real 1986 and 1987 GIMEs' captures
+// of ROWTEST, which waits for HS, need the delay on both chips.  HBORD is also
+// just after the boundary.  Luc Dion's GIMESCAN and driedamble's EDGES need that.
+static constexpr int GIME_HSYNC_DELAY_PIXEL_CLOCKS = 1;
+static constexpr int GIME_HBORD_DELAY_CLOCKS = 1;
 
 // The GIME counts 114 fast CPU cycles in a scanline, of eight pixels each.  Our
 // scanline starts at the first of these positions within that count.  The others
@@ -347,8 +349,6 @@ void gime_device::device_start()
 	save_item(NAME(m_interrupt_value));
 	save_item(NAME(m_irq));
 	save_item(NAME(m_firq));
-	save_item(NAME(m_new_irq));
-	save_item(NAME(m_new_firq));
 	save_item(NAME(m_timer_stopped));
 	save_item(NAME(m_timer_pending));
 	save_item(NAME(m_is_blinking));
@@ -773,7 +773,7 @@ void gime_device::schedule_timer(int ticks, bool count_now)
 	{
 		// slow ticks come once a scanline, when HS falls
 		const int period = 228 * 8;
-		const int phase = period - GIME_HSYNC_LOW_PIXEL_CLOCKS * 2;
+		const int phase = period - GIME_HSYNC_LOW_PIXEL_CLOCKS * 2 + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
 
 		// the first tick is the next HS fall after now, or one right now if
 		// the CPU has just started the timer
@@ -989,13 +989,13 @@ inline uint8_t gime_device::read_gime_register(offs_t offset)
 	switch(offset)
 	{
 		case 2: // $FF92 - read pending IRQs
-			result = m_irq & ~unseen_interrupts(m_new_irq);
-			change_gime_irq(m_irq & ~result);
+			result = m_irq;
+			change_gime_irq(0);
 			break;
 
 		case 3: // $FF93 - read pending FIRQs
-			result = m_firq & ~unseen_interrupts(m_new_firq);
-			change_gime_firq(m_firq & ~result);
+			result = m_firq;
+			change_gime_firq(0);
 			break;
 
 #ifdef NOPE_NOT_READABLE
@@ -1260,6 +1260,7 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			{
 				change_row_requests(m_gime_registers[0x09]);
 				add_resolution_change(GIME_MODE_CHANGE_DELAY);
+				change_horizontal_edges(data ^ xorval, m_gime_registers[0x09]);
 			}
 
 			break;
@@ -1284,9 +1285,8 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			{
 				change_row_requests(data ^ xorval);
 				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
+				change_horizontal_edges(m_gime_registers[0x08], data ^ xorval);
 			}
-			if (xorval & 0x04)
-				change_horizontal_border(!(data & 0x04));
 			break;
 
 		case 0x0a:
@@ -1713,30 +1713,52 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 	{
 		const auto [start, end] = horizontal_active_area();
 		m_horizontal_border_timer->adjust(clocks_to_attotime(end));
+		adjust_horizontal_sync_off(horizontal_sync_off_time());
 	}
 }
 
 
 
 //-------------------------------------------------
-//  change_horizontal_border - a new width moves
-//  the end of the picture, or misses it
+//  change_horizontal_edges - a new width moves the
+//  end of the picture, or misses it.  A new dot
+//  width moves HBORD and HS falling, see dot_delay.
 //-------------------------------------------------
 
-void gime_device::change_horizontal_border(bool was_wide)
+void gime_device::change_horizontal_edges(uint8_t old_ff98, uint8_t old_ff99)
 {
-	if (m_legacy_video)
+	const int old_delay = edge_delay(old_ff98, old_ff99);
+	const int delay = edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
+	const bool width_changed = !m_legacy_video && ((old_ff99 ^ m_gime_registers[0x09]) & 0x04);
+	if (!width_changed && delay == old_delay)
 		return;
 
-	const int moved = was_wide ? -128 : 128;
 	const int clocks = clocks_since_scanline_start();
 	const int end = horizontal_active_area().second;
-	if (clocks < end - moved)
+	const int moved = !width_changed ? 0 : (old_ff99 & 0x04) ? -128 : 128;
+	if (clocks < end - delay - moved + old_delay)
 	{
-		if (clocks < end)
-			m_horizontal_border_timer->adjust(clocks_to_attotime(end - clocks));
+		if (!width_changed || clocks < end)
+			m_horizontal_border_timer->adjust(clocks_to_attotime(std::max(end - clocks, 0)));
 		else
 			m_horizontal_border_timer->reset();
+	}
+
+	if (delay != old_delay)
+	{
+		if (hs_r())
+		{
+			const attotime off = horizontal_sync_off_time(), now = clocks_to_attotime(clocks);
+			adjust_horizontal_sync_off(off > now ? off - now : attotime::zero);
+		}
+
+		// the slow timer counts HS falling
+		if (timer_type() == GIME_TIMER_63USEC && !m_gime_clock_timer->expire().is_never())
+		{
+			const attotime moved_by = clocks_to_attotime(std::abs(delay - old_delay));
+			const attotime remaining = m_gime_clock_timer->remaining();
+			m_gime_clock_timer->adjust(delay > old_delay ? remaining + moved_by : remaining > moved_by ? remaining - moved_by : attotime::zero);
+		}
 	}
 }
 
@@ -1887,7 +1909,8 @@ std::pair<int, int> gime_device::horizontal_active_area() const
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
 	const int start = GIME_HBORD_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int length = wide ? GIME_WIDE_ACTIVE_VIDEO_CLOCKS : GIME_ACTIVE_VIDEO_CLOCKS;
-	return std::make_pair(start * 8 + GIME_BORDER_DELAY_PIXEL_CLOCKS * 2, (start + length) * 8);
+	const int delay = GIME_HBORD_DELAY_CLOCKS + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
+	return std::make_pair(start * 8 + delay, (start + length) * 8 + delay);
 }
 
 
@@ -1942,28 +1965,8 @@ uint8_t gime_device::active_interrupt_sources() const
 
 TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
 {
-	const uint8_t irq = m_irq;
-	const uint8_t firq = m_firq;
 	set_interrupt_value(INTERRUPT_HBORD, true);
 	set_interrupt_value(INTERRUPT_HBORD, false);
-	m_new_irq = m_irq & ~irq;
-	m_new_firq = m_firq & ~firq;
-}
-
-
-
-//-------------------------------------------------
-//  unseen_interrupts - HBORD starts just after a
-//  CPU cycle ends.  The CPU still takes the
-//  interrupt in the cycle that begins there, but
-//  a read in the cycle that ends there is too soon
-//  to see the flag, and leaves it pending.
-//-------------------------------------------------
-
-uint8_t gime_device::unseen_interrupts(uint8_t new_interrupts) const
-{
-	const int since = clocks_since_scanline_start() - horizontal_active_area().second;
-	return (since >= 0 && since < GIME_BORDER_DELAY_PIXEL_CLOCKS * 2) ? new_interrupts : 0;
 }
 
 
@@ -2050,7 +2053,7 @@ attotime gime_device::field_sync_delay()
 
 attotime gime_device::horizontal_sync_off_time()
 {
-	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_BORDER_DELAY_PIXEL_CLOCKS) * 2);
+	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_HSYNC_DELAY_PIXEL_CLOCKS) * 2 + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]));
 }
 
 
@@ -2228,6 +2231,19 @@ int gime_device::dot_delay(uint8_t ff98, uint8_t ff99)
 	else
 		dot_shift = 1 - BIT(ff99, 4);
 	return (2 << dot_shift) - 4;
+}
+
+
+
+//-------------------------------------------------
+//  edge_delay - how much later the CPU sees HBORD
+//  and HS falling because of the width of the dots,
+//  in master clocks
+//-------------------------------------------------
+
+int gime_device::edge_delay(uint8_t ff98, uint8_t ff99) const
+{
+	return m_legacy_video ? 0 : dot_delay(ff98, ff99) * 2;
 }
 
 
