@@ -124,6 +124,10 @@ static constexpr int GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS = 6;
 // than the above, from real captures of Luc Dion's GIMETORT.
 static constexpr int GIME_COLOR_CHANGE_DELAY = 2;
 
+// A $FF99 write within active video changes the resolution this many pixels (at
+// 640 across) later than the above, from the same captures.
+static constexpr int GIME_RESOLUTION_CHANGE_DELAY = GIME_TYPE_1987 ? 3 : 2;
+
 // HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
 // scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
 // edges, field sync, VBORD and the line-rate timer against this falling edge.
@@ -286,6 +290,10 @@ void gime_device::device_start()
 	save_item(STRUCT_MEMBER(m_palette_accesses, m_index));
 	save_item(STRUCT_MEMBER(m_palette_accesses, m_previous));
 	save_item(STRUCT_MEMBER(m_palette_accesses, m_color));
+	save_item(NAME(m_resolution_change_count));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_position));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_ff98_value));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_ff99_value));
 	save_item(NAME(m_composite_phase_invert));
 	save_item(NAME(m_video_position));
 	save_item(NAME(m_scanline_pitch));
@@ -316,6 +324,9 @@ void gime_device::device_start()
 		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_index), i);
 		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_previous), i);
 		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_color), i);
+		save_item(NAME(m_scanlines[i].m_resolution_changed), i);
+		save_item(NAME(m_scanlines[i].m_end_offset), i);
+		save_item(NAME(m_scanlines[i].m_pixels), i);
 	}
 }
 
@@ -415,6 +426,7 @@ void gime_device::device_reset()
 	/* initialize palette */
 	memset(m_palette, 0, sizeof(m_palette));
 	m_palette_access_count = 0;
+	m_resolution_change_count = 0;
 
 	/* clear SAM state */
 	m_sam_state = 0x0000;
@@ -1138,6 +1150,8 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				m_composite_phase_invert = (data & 0x20);
 				update_composite_palette();
 			}
+			if (xorval & 0x80)
+				add_resolution_change();
 
 			break;
 
@@ -1157,6 +1171,8 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//        Bits 0-1 CRES Color Resolution
 			if (xorval & 0x60)
 				update_geometry();
+			if (xorval & 0x1b)
+				add_resolution_change();
 			break;
 
 		case 0x0a:
@@ -2010,6 +2026,8 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			m_horizontal_offset = m_gime_registers[0x0f];
 		m_horizontal_offset_taken = true;
 		m_horizontal_offset_latched = true;
+		m_resolution_change_count = 0;
+		update_value(&m_scanlines[physical_scanline].m_resolution_changed, uint8_t(0));
 	}
 
 	// Advance once per scanline when the row height expires.
@@ -2138,6 +2156,9 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		}
 	}
 
+	if (end_clock >= active_end_clock && m_resolution_change_count > 0 && !m_legacy_video)
+		record_resolution_changes(physical_scanline);
+
 	/* sanity checks */
 	assert(pitch > 0);
 
@@ -2149,6 +2170,198 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		m_scanline_pitch = pitch;
 		m_scanline_lines_per_row = get_lines_per_row();
 	}
+}
+
+
+
+//-------------------------------------------------
+//  add_resolution_change - note a change made to
+//  the video mode or resolution registers within
+//  active video
+//-------------------------------------------------
+
+void gime_device::add_resolution_change()
+{
+	if (m_legacy_video || !m_horizontal_offset_latched || m_resolution_change_count >= MAX_RESOLUTION_CHANGES)
+		return;
+
+	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
+	change.m_position = clocks_since_scanline_start() / 2 - GIME_NATIVE_ACTIVE_VIDEO_CLOCK * 4 + GIME_RESOLUTION_CHANGE_DELAY;
+	change.m_ff98_value = m_gime_registers[0x08];
+	change.m_ff99_value = m_gime_registers[0x09];
+}
+
+
+
+//-------------------------------------------------
+//  record_resolution_changes - work out the pixels
+//  of a native scanline whose mode or resolution
+//  changed within active video
+//
+//  The GIME reads two bytes every eight pixels (at
+//  640 across), and the resolution decides which
+//  of them it keeps, when it moves to the next two,
+//  when it starts to shift a byte out, and how
+//  long each dot lasts.  A change affects each of
+//  these from then on, so the picture near it can
+//  repeat, skip or mix data.  Luc Dion worked out
+//  this timing; it matches real 1986 and 1987
+//  GIMEs' captures of his GIMETORT.
+//-------------------------------------------------
+
+void gime_device::record_resolution_changes(uint16_t physical_scanline)
+{
+	scanline_record &scanline = m_scanlines[physical_scanline];
+
+	// Indexed by the bytes read per row:  16/20, 32/40, 64/80 and 128/160.
+	// Each pattern is for the number of the eight pixel cell.
+	struct cell_pattern { uint8_t m_mask, m_value; };
+	static constexpr cell_pattern keep_first[4]  = { { 7, 4 }, { 3, 0 }, { 1, 0 }, { 0, 0 } };
+	static constexpr cell_pattern keep_second[4] = { { 7, 1 }, { 3, 3 }, { 1, 0 }, { 0, 0 } };
+	static constexpr cell_pattern shift_load[4]  = { { 3, 1 }, { 1, 1 }, { 0, 0 }, { 0, 0 } };
+	const auto matches = [] (const cell_pattern &pattern, int cell) { return (cell & pattern.m_mask) == pattern.m_value; };
+
+	// fetching starts this many pixels before the picture, in the fourth of
+	// each eight cells
+	constexpr int LEAD_PIXELS = 15;
+	constexpr int FIRST_CELL = 4;
+
+	const uint8_t start_ff99 = scanline.m_ff99_value;
+	const bool wide = start_ff99 & 0x04;
+	const int width = wide ? 640 : 512;
+	const uint32_t bank_512k = (m_gime_registers[0x0b] & 0x0f) * 0x80000;
+	const uint32_t base_offset = (m_horizontal_offset & 0x7f) * 2;
+
+	// use the graphics bytes already recorded where there are some
+	const int recorded_bytes = (scanline.m_ff98_value & 0x80) ? (4 << BIT(start_ff99, 3, 2)) * (wide ? 5 : 4) : 0;
+	const auto fetch = [&] (int offset) -> uint8_t
+	{
+		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((m_video_position + ((base_offset + offset) & 0xff)) | bank_512k);
+	};
+
+	bool graphics = false, attributes = false;
+	int row_size = 0, load_rate = 0, depth = 0, dot_shift = 0, underline = -1;
+	const auto set_resolution = [&] (uint8_t ff98, uint8_t ff99)
+	{
+		graphics = ff98 & 0x80;
+		attributes = !graphics && (ff99 & 0x01);
+		if (graphics)
+		{
+			row_size = load_rate = BIT(ff99, 3, 2);
+			depth = BIT(ff99, 0, 2);
+			if (row_size == 3 && depth == 0)
+				depth = 1;
+			dot_shift = 2 - row_size + depth;
+		}
+		else
+		{
+			load_rate = 1 + BIT(ff99, 4);
+			row_size = load_rate + (attributes ? 1 : 0);
+			dot_shift = 1 - BIT(ff99, 4);
+			underline = underline_line(ff98);
+		}
+	};
+	set_resolution(scanline.m_ff98_value, start_ff99);
+
+	// a byte loads into the shifter with its first dot in the lowest bits, so
+	// after a color depth change, what is left of it comes out in another order
+	const auto arrange = [&] (uint8_t data) -> uint8_t
+	{
+		switch (depth)
+		{
+			case 0:     return bitswap<8>(data, 0, 1, 2, 3, 4, 5, 6, 7);
+			case 1:     return bitswap<8>(data, 1, 0, 3, 2, 5, 4, 7, 6);
+			default:    return bitswap<8>(data, 3, 2, 1, 0, 7, 6, 5, 4);
+		}
+	};
+
+	int word = 0;
+	bool advance = true;
+	uint8_t fetched[2] = { 0, 0 };
+	uint8_t held = 0;               // graphics, or the attributes of text
+	uint8_t held_character = 0;     // text, or the first byte of each two in the largest rows
+	uint8_t shifter = 0, text_shifter = 0, attribute = 0;
+	uint8_t next_color = 0, color = 0;
+	int change = 0;
+	for (int pixel = -LEAD_PIXELS; pixel < MAX_BODY_PIXELS; pixel++)
+	{
+		// changes after the picture don't move its end
+		while (change < m_resolution_change_count && pixel < width && m_resolution_changes[change].m_position + (wide ? 64 : 0) <= pixel)
+		{
+			set_resolution(m_resolution_changes[change].m_ff98_value, m_resolution_changes[change].m_ff99_value);
+			change++;
+		}
+
+		const int cell = (pixel + LEAD_PIXELS) / 8 + FIRST_CELL;
+		const int phase = (pixel + LEAD_PIXELS) & 7;
+
+		// text with attributes takes the second byte in the cell after the first
+		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
+			((graphics || attributes) ? held : held_character) = fetched[1];
+
+		// move to the next two bytes
+		bool new_advance;
+		switch (row_size)
+		{
+			case 0:     new_advance = BIT(cell, 2);     break;
+			case 1:     new_advance = !BIT(cell, 1);    break;
+			case 2:     new_advance = !BIT(cell, 0);    break;
+			default:    new_advance = phase < 4;        break;
+		}
+		if (new_advance && !advance)
+			word = (word + 1) & 0x7f;
+		advance = new_advance;
+
+		if (phase == 6)
+		{
+			fetched[0] = fetch(word * 2);
+			fetched[1] = fetch(word * 2 + 1);
+			if (matches(keep_first[row_size], cell))
+				((graphics && row_size < 3) ? held : held_character) = fetched[0];
+		}
+
+		// one dot
+		const int dot_mask = (1 << dot_shift) - 1;
+		if (((pixel + LEAD_PIXELS) & dot_mask) == (11 & dot_mask))
+		{
+			color = next_color;
+			if (graphics)
+			{
+				// with both color resolution bits set, only palette 0 shows
+				const int bits = 1 << depth;
+				next_color = (depth == 3) ? 0 : (shifter & ((1 << bits) - 1));
+				shifter >>= bits;
+			}
+			else
+			{
+				const bool blinked = (attribute & 0x80) && m_is_blinking;
+				const bool underlined = attributes && (attribute & 0x40) && m_line_in_row == underline;
+				const bool lit = (BIT(text_shifter, 7) || underlined) && !(attributes && blinked);
+				if (attributes)
+					next_color = lit ? (8 | BIT(attribute, 3, 3)) : BIT(attribute, 0, 3);
+				else
+					next_color = lit ? 1 : 0;
+				shifter = 0;
+			}
+			text_shifter <<= 1;
+
+			const bool load = (phase == 3) && matches(shift_load[load_rate], cell);
+			if (load || (phase == 7 && graphics && row_size == 3))
+			{
+				shifter = arrange((graphics && row_size == 3 && phase == 3) ? held_character : held);
+				text_shifter = (m_line_in_row < 8) ? hires_font[held_character & 0x7f][m_line_in_row] : 0;
+				attribute = held;
+			}
+		}
+
+		if (pixel >= 0)
+			update_value(&scanline.m_pixels[pixel], color);
+	}
+
+	// the end of the picture is as late as its last dots
+	const int end_offset = std::min((2 << dot_shift) - 4, MAX_BODY_PIXELS - 640);
+	update_value(&scanline.m_end_offset, int8_t(end_offset));
+	update_value(&scanline.m_resolution_changed, uint8_t(1));
 }
 
 
@@ -2323,6 +2536,38 @@ inline uint32_t gime_device::emit_gime_graphics_samples(const scanline_record *s
 
 
 //-------------------------------------------------
+//  underline_line - the line of a character that
+//  the underline attribute lights up
+//-------------------------------------------------
+
+int gime_device::underline_line(uint8_t ff98)
+{
+	/* to quote SockMaster:
+	*
+	* The underline attribute will light up the bottom scan line of the character
+	* if the lines are set to 8 or 9.  Not appear at all when less, or appear on
+	* the 2nd to bottom scan line if set higher than 9.  Further exception being
+	* the $x7 setting where the whole screen is filled with only one line of data
+	* - but it's glitched - the line repeats over and over again every 16 scan
+	* lines..  Nobody will use this mode, but that's what happens if you want to
+	* make things really authentic :)
+	*/
+	switch(ff98 & 0x07)
+	{
+		case 0x03:
+			return 7;
+		case 0x04:
+		case 0x05:
+			return 8;
+		case 0x06:
+			return 9;
+	}
+	return -1;
+}
+
+
+
+//-------------------------------------------------
 //  emit_gime_text_samples
 //-------------------------------------------------
 
@@ -2337,33 +2582,7 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 	uint8_t fg = (attribute == NO_ATTRIBUTE) ? 1 : ((attribute >> 3) & 0x07) + 0x08;
 
 	/* underline attribute */
-	int underline_line = -1;
-	if ((attribute != NO_ATTRIBUTE) && (attribute & 0x40))
-	{
-		/* to quote SockMaster:
-		*
-		* The underline attribute will light up the bottom scan line of the character
-		* if the lines are set to 8 or 9.  Not appear at all when less, or appear on
-		* the 2nd to bottom scan line if set higher than 9.  Further exception being
-		* the $x7 setting where the whole screen is filled with only one line of data
-		* - but it's glitched - the line repeats over and over again every 16 scan
-		* lines..  Nobody will use this mode, but that's what happens if you want to
-		* make things really authentic :)
-		*/
-		switch(scanline->m_ff98_value & 0x07)
-		{
-			case 0x03:
-				underline_line = 7;
-				break;
-			case 0x04:
-			case 0x05:
-				underline_line = 8;
-				break;
-			case 0x06:
-				underline_line = 9;
-				break;
-		}
-	}
+	const int underline = ((attribute != NO_ATTRIBUTE) && (attribute & 0x40)) ? underline_line(scanline->m_ff98_value) : -1;
 
 	for (int i = 0; i < sample_count; i++)
 	{
@@ -2372,12 +2591,27 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 			for (int k = 0; k < xscale; k++)
 			{
 				uint8_t font_byte = scanline->m_line_in_row < 8 ? hires_font[data[i] & 0x7f][scanline->m_line_in_row] : 0;
-				bool bit = (scanline->m_line_in_row == underline_line) || ((font_byte >> (7 - j)) & 0x01);
+				bool bit = (scanline->m_line_in_row == underline) || ((font_byte >> (7 - j)) & 0x01);
 				pixels[(i * 8 + j) * xscale + k] = bit ? palette[fg] : palette[bg];
 			}
 		}
 	}
 	return sample_count * 8 * xscale;
+}
+
+
+
+//-------------------------------------------------
+//  emit_recorded_pixels - for scanlines whose
+//  resolution changed, in samples of eight pixels
+//-------------------------------------------------
+
+uint32_t gime_device::emit_recorded_pixels(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
+{
+	const uint8_t *data = &scanline->m_pixels[sample_start * 8];
+	for (int i = 0; i < sample_count * 8; i++)
+		pixels[i] = palette[data[i]];
+	return sample_count * 8;
 }
 
 
@@ -2405,6 +2639,11 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 		left_border = SCREEN_WIDTH;
 		right_border = SCREEN_WIDTH;
 	}
+
+	/* a resolution change can move the end of the picture */
+	const bool resolution_changed = !m_legacy_video && (sample_count > 0) && scanline->m_resolution_changed;
+	if (resolution_changed)
+		right_border += scanline->m_end_offset;
 
 	/* left border */
 	for (int x = min_x; x < left_border; x++)
@@ -2453,7 +2692,7 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 		resolved_palette = resolver->get_palette(colors);
 
 		pixel_t buffer[SCREEN_WIDTH];
-		pixel_t *const output = (last_pixel - first_pixel < body_width) ? buffer : pixels;
+		pixel_t *const output = (resolution_changed || last_pixel - first_pixel < body_width) ? buffer : pixels;
 		for (int x = 0, pixel_position = 0; x < sample_count; )
 		{
 			/* determine how many bytes exist for which the mode is identical */
@@ -2570,6 +2809,14 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 					render_scanline<32, &gime_device::emit_mc6847_samples<2>>(scanline, pixels, min_x, max_x, &resolver);
 					break;
 			}
+		}
+		else if (scanline->m_resolution_changed)
+		{
+			/* GIME graphics or text, with changes within the scanline */
+			if (scanline->m_ff99_value & 0x04)
+				render_scanline<84, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
+			else
+				render_scanline<68, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
 		}
 		else if (scanline->m_ff98_value & 0x80)
 		{

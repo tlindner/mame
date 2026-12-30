@@ -109,6 +109,20 @@ protected:
 	// there can be one for each fast CPU cycle in a scanline
 	static constexpr int MAX_PALETTE_ACCESSES = 114;
 
+	// a write to the video mode or resolution registers within active video
+	struct resolution_change
+	{
+		int16_t m_position;     // in screen pixels from the start of narrow active video
+		uint8_t m_ff98_value;
+		uint8_t m_ff99_value;
+	};
+
+	// there can be one for each fast CPU cycle in a scanline
+	static constexpr int MAX_RESOLUTION_CHANGES = 114;
+
+	// widest active video, and how late the picture can end
+	static constexpr int MAX_BODY_PIXELS = 640 + 32;
+
 	struct scanline_record
 	{
 		uint8_t m_border[SCREEN_WIDTH];
@@ -122,6 +136,9 @@ protected:
 		uint8_t m_palette[16];
 		uint8_t m_palette_access_count;
 		palette_access m_palette_accesses[MAX_PALETTE_ACCESSES];
+		uint8_t m_resolution_changed;
+		int8_t m_end_offset;
+		uint8_t m_pixels[MAX_BODY_PIXELS];
 	};
 
 	typedef uint32_t (gime_device::*get_data_func)(uint32_t, uint8_t *, uint8_t *);
@@ -195,6 +212,10 @@ protected:
 	uint8_t                     m_palette[16];
 	palette_access              m_palette_accesses[MAX_PALETTE_ACCESSES];
 	uint8_t                     m_palette_access_count = 0;
+
+	// resolution changes within the current scanline
+	resolution_change           m_resolution_changes[MAX_RESOLUTION_CHANGES];
+	uint8_t                     m_resolution_change_count = 0;
 
 	// incidentals
 	required_device<cpu_device> m_maincpu;
@@ -292,16 +313,20 @@ protected:
 	template<uint8_t xres, get_data_func get_data, bool record_mode>
 	uint32_t record_scanline_res(int scanline, int32_t start_clock, int32_t end_clock);
 	void record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock);
+	void add_resolution_change();
+	void record_resolution_changes(uint16_t physical_scanline);
 
 	// rendering sampled graphics
 	typedef uint32_t (gime_device::*emit_samples_proc)(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	uint32_t emit_dummy_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	template<int xscale, bool overlapping_colors = false>
 	uint32_t emit_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
+	static int underline_line(uint8_t ff98);
 	template<int xscale>
 	uint32_t emit_gime_text_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	template<int xscale, int bits_per_pixel>
 	uint32_t emit_gime_graphics_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
+	uint32_t emit_recorded_pixels(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	template<int sample_count, emit_samples_proc emit_samples>
 	void render_scanline(const scanline_record *scanline, pixel_t *pixels, int min_x, int max_x, palette_resolver *resolver);
 };
