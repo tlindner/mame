@@ -236,6 +236,7 @@ void gime_device::device_start()
 	// allocate timer
 	m_gime_clock_timer = timer_alloc(FUNC(gime_device::timer_elapsed), this);
 	m_vertical_border_timer = timer_alloc(FUNC(gime_device::vertical_border_interrupt), this);
+	m_start_address_timer = timer_alloc(FUNC(gime_device::take_start_address), this);
 	m_horizontal_border_timer = timer_alloc(FUNC(gime_device::horizontal_border_interrupt), this);
 	m_cpu_clock_timer = timer_alloc(FUNC(gime_device::cpu_clock_changed), this);
 
@@ -1575,14 +1576,43 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
 
 void gime_device::enter_body()
 {
-	// The start address is latched as the first line of the active area
-	// begins, not at the start of the frame.  Luc Dion's GIMETST1 points
+	// The 1986 GIME latches the start address as the first line of the active
+	// area begins, not at the start of the frame.  Luc Dion's GIMETST1 points
 	// $FF9D at other memory through vertical blanking and most of the top
 	// border and restores it a few lines before the picture.
-	m_video_position = get_video_base();
+	if (!GIME_TYPE_1987)
+		m_video_position = get_video_base();
 
 	// VBORD is active outside the active area
 	m_vertical_border_timer->adjust(field_sync_delay(), 0);
+}
+
+
+
+//-------------------------------------------------
+//  field_sync_changed
+//-------------------------------------------------
+
+void gime_device::field_sync_changed(bool line)
+{
+	super::field_sync_changed(line);
+
+	// The 1987 GIME latches the start address four lines after field sync
+	// falls, in every mode.  Luc Dion measured this, and his GIMETORT shows a
+	// different page on each GIME because of it.
+	if (GIME_TYPE_1987 && !line)
+		m_start_address_timer->adjust(clocks_to_attotime(4 * 228 * 4 * 2));
+}
+
+
+
+//-------------------------------------------------
+//  take_start_address
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::take_start_address)
+{
+	m_video_position = get_video_base();
 }
 
 

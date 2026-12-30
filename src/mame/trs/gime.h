@@ -85,6 +85,7 @@ protected:
 	virtual TIMER_CALLBACK_MEMBER(horizontal_sync_changed) override;
 	virtual void enter_body() override;
 	virtual void enter_bottom_border() override;
+	virtual void field_sync_changed(bool line) override;
 	virtual attotime field_sync_delay() override;
 	virtual attotime horizontal_sync_off_time() override;
 	virtual void record_border_scanline(uint16_t physical_scanline) override;
@@ -185,6 +186,7 @@ protected:
 	required_device<ram_device> m_ram;
 	emu_timer *                 m_gime_clock_timer;
 	emu_timer *                 m_vertical_border_timer;
+	emu_timer *                 m_start_address_timer;
 	emu_timer *                 m_horizontal_border_timer;
 	emu_timer *                 m_cpu_clock_timer;
 	required_device<cococart_slot_device> m_cart_device;
@@ -248,6 +250,7 @@ protected:
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
 	TIMER_CALLBACK_MEMBER(horizontal_border_interrupt);
 	TIMER_CALLBACK_MEMBER(vertical_border_interrupt);
+	TIMER_CALLBACK_MEMBER(take_start_address);
 	TIMER_CALLBACK_MEMBER(cpu_clock_changed);
 
 	// video
