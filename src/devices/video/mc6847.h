@@ -295,6 +295,7 @@ protected:
 	virtual void field_sync_changed(bool line);
 	virtual void enter_body();
 	virtual void enter_bottom_border();
+	virtual int end_scanline() { return 1; }
 	virtual void record_border_scanline(uint16_t physical_scanline);
 	virtual void record_partial_border_scanline(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock) { record_border_scanline(physical_scanline); }
 	virtual void record_full_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline) = 0;
@@ -457,6 +458,7 @@ protected:
 	bool is_pal_padding_line(int scanline) const;
 	virtual attotime field_sync_delay();
 	virtual attotime horizontal_sync_off_time();
+	uint16_t scanline_count() const { return m_physical_scanline; }
 
 	// time of the most recent scanline boundary (HS rising)
 	attotime scanline_start_time() const { return m_hsync_on_timer->start(); }
@@ -488,6 +490,7 @@ private:
 
 	// video state
 	uint16_t m_physical_scanline;
+	uint16_t m_display_scanline;
 	uint16_t m_logical_scanline;
 	uint16_t m_logical_scanline_zone;
 	bool m_horizontal_sync;
@@ -498,7 +501,7 @@ private:
 	virtual TIMER_CALLBACK_MEMBER(change_horizontal_sync);
 	TIMER_CALLBACK_MEMBER(change_field_sync);
 	void update_field_sync_timer();
-	void next_scanline();
+	void next_scanline(int count);
 	int32_t get_clocks_since_hsync();
 
 	// debugging

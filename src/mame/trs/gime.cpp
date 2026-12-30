@@ -91,6 +91,11 @@
     GIMESCAN, GIMETORT, GIMETST1: Luc Dion's tests of GIME timing, interrupts
     and changes made within a scanline.
 
+    GIMEBRD, GIMERIB, GIMEOVR: Luc Dion's tests of pictures in the side
+    borders.  GIMEOVR also measures how they change the 1986 GIME's frame.
+
+    OVERSCAN: Shows a picture across both side borders on a 1987 GIME.
+
 **********************************************************************
 
     CREDITS
@@ -102,13 +107,15 @@
         Measurements of both chips (CC BY 4.0).  Used for the interrupt,
         border and field sync timing, the timer, when the video start address
         is taken, the text blink rate, the 199 line mode, 20 byte rows, color
-        depth 3, and the marks left by palette accesses.  Daniel Spears
-        measured the length of those marks on the 1987 GIME.
+        depth 3, the marks left by palette accesses, and pictures in the side
+        borders.  Daniel Spears measured the length of the palette marks on the
+        1987 GIME.
 
     https://github.com/Frozenbeefpie/gime-twins
         GIME Twins, a model of both chips (MIT License).  Used for the row
         address and row counter of the 1986 GIME, and for the fetch and shift
-        timing behind mode changes within a scanline.
+        timing behind mode changes within a scanline, and where the picture
+        starts and ends.
 
     GIME Twins credits its equations read from the dies of both chips to
     Stephen Dennis's gime-die project (MIT License), which also confirmed the
@@ -177,6 +184,18 @@ static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
 // it.  Real 1986 and 1987 GIMEs' captures of ROWTEST, which waits for HS, need
 // the delay on both chips, and Luc Dion's GIMESCAN needs it for HBORD.
 static constexpr int GIME_BORDER_DELAY_PIXEL_CLOCKS = 1;
+
+// The GIME counts 114 fast CPU cycles in a scanline, of eight pixels each.  Our
+// scanline starts at the first of these positions within that count.  The others
+// place our narrow active video and our screen in it.
+static constexpr int GIME_FIRST_POSITION = 71;
+static constexpr int GIME_POSITIONS = 114 * 8;
+static constexpr int GIME_NARROW_VIDEO_POSITION = 239;
+static constexpr int GIME_PIXEL_POSITION = 135;     // for the fetched pixels
+static constexpr int GIME_BORDER_POSITION = 132;    // for the side borders
+
+// the GIME's count of scanlines at the first one of ours, as refreshes use it
+static constexpr int GIME_FIRST_SCANLINE = GIME_TYPE_1987 ? 16 : 17;
 
 // VDG clocks of active video in 32- and 40-byte modes
 static constexpr int GIME_ACTIVE_VIDEO_CLOCKS = 128;
@@ -344,6 +363,17 @@ void gime_device::device_start()
 	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
 	save_item(NAME(m_legacy_video));
+	save_item(NAME(m_scanlines_recorded));
+	save_item(NAME(m_previous_scanlines_recorded));
+	save_item(NAME(m_picture_open));
+	save_item(NAME(m_next_picture_open));
+	save_item(NAME(m_picture_start));
+	save_item(NAME(m_picture_end));
+	save_item(NAME(m_fetch_word));
+	save_item(NAME(m_scanline_position));
+	save_item(NAME(m_previous_scanline_position));
+	save_item(NAME(m_scanline_ff98));
+	save_item(NAME(m_scanline_ff99));
 
 	for (int i = 0; i < std::size(m_scanlines); i++)
 	{
@@ -364,7 +394,8 @@ void gime_device::device_start()
 		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_previous), i);
 		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_color), i);
 		save_item(NAME(m_scanlines[i].m_resolution_changed), i);
-		save_item(NAME(m_scanlines[i].m_end_offset), i);
+		save_item(NAME(m_scanlines[i].m_picture_start), i);
+		save_item(NAME(m_scanlines[i].m_picture_end), i);
 		save_item(NAME(m_scanlines[i].m_pixels), i);
 	}
 }
@@ -484,6 +515,8 @@ void gime_device::device_reset()
 	m_horizontal_offset = 0;
 	m_horizontal_offset_latched = false;
 	m_horizontal_offset_taken = false;
+	m_scanline_ff98 = 0;
+	m_scanline_ff99 = 0;
 
 	m_displayed_rgb = false;
 
@@ -1221,8 +1254,10 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//        Bits 0-1 CRES Color Resolution
 			if (xorval & 0x60)
 				update_geometry();
-			if (xorval & 0x1b)
+			if (xorval & 0x1f)
 				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
+			if (xorval & 0x04)
+				change_horizontal_border(!(data & 0x04));
 			break;
 
 		case 0x0a:
@@ -1601,6 +1636,16 @@ void gime_device::new_frame()
 	m_horizontal_offset_latched = false;
 	m_horizontal_offset_taken = false;
 
+	// a frame can be shorter than the one before, see end_scanline
+	for (int y = m_scanlines_recorded; y < m_previous_scanlines_recorded; y++)
+	{
+		for (int x = 0; x < SCREEN_WIDTH; x++)
+			update_value(&m_scanlines[y].m_border[x], uint8_t(0));
+		update_value(&m_scanlines[y].m_line_in_row, uint8_t(~0));
+	}
+	m_previous_scanlines_recorded = m_scanlines_recorded;
+	m_scanlines_recorded = 0;
+
 	/* latch in the vertical scroll position */
 	m_line_in_row = m_gime_registers[0x00] & 0x80 ? 0 : m_gime_registers[0x0c] & 0x0f;
 	if (m_line_in_row >= get_lines_per_row())
@@ -1627,6 +1672,10 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 		m_horizontal_offset_latched = false;
 		m_horizontal_offset_taken = false;
 		m_palette_access_count = 0;
+		m_resolution_change_count = 0;
+		m_picture_open = m_next_picture_open;
+		m_scanline_ff98 = m_gime_registers[0x08];
+		m_scanline_ff99 = m_gime_registers[0x09];
 	}
 
 	// HBORD starts at the end of the active area
@@ -1635,6 +1684,126 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 		const auto [start, end] = horizontal_active_area();
 		m_horizontal_border_timer->adjust(clocks_to_attotime(end));
 	}
+}
+
+
+
+//-------------------------------------------------
+//  change_horizontal_border - a new width moves
+//  the end of the picture, or misses it
+//-------------------------------------------------
+
+void gime_device::change_horizontal_border(bool was_wide)
+{
+	if (m_legacy_video)
+		return;
+
+	const int moved = was_wide ? -128 : 128;
+	const int clocks = clocks_since_scanline_start();
+	const int end = horizontal_active_area().second;
+	if (clocks < end - moved)
+	{
+		if (clocks < end)
+			m_horizontal_border_timer->adjust(clocks_to_attotime(end - clocks));
+		else
+			m_horizontal_border_timer->reset();
+	}
+}
+
+
+
+//-------------------------------------------------
+//  picture_tracker::step - advance to a position
+//  in the GIME's count of the scanline.  Returns
+//  whether the picture is about to start.
+//
+//  In the side borders, the picture starts at one
+//  count for each width, or 32 cycles after it.  It
+//  then ends at one count only, so a program that
+//  changes the width in time to miss that keeps
+//  the picture open through the side borders.
+//  John Kowalski (Sock Master) found this trick.
+//  The counts are from GIME Twins and gime-die (see
+//  CREDITS above), and match real 1986 and 1987
+//  GIMEs' captures of Luc Dion's GIMEBRD and
+//  GIMEOVR.
+//-------------------------------------------------
+
+bool gime_device::picture_tracker::step(int position, bool wide)
+{
+	const int cycle = position / 8;
+	const int phase = position & 7;
+	const bool start = !m_open && (cycle & 0x5f) == (wide ? 19 : 27);
+
+	// The 1986 GIME counts a start that a change of width then cuts short.
+	// The picture needs the start to last until the next cycle, or on the
+	// 1987 GIME, to be there in the middle of the cycle.
+	if (GIME_TYPE_1987 ? (phase == 4) : (phase == 0))
+		m_delay = (m_delay << 1) | ((GIME_TYPE_1987 ? start : m_starting) ? 1 : 0);
+	if (start && !m_starting)
+		m_starts++;
+	m_starting = start;
+
+	if (position % 8 == 4)
+	{
+		if (BIT(m_delay, GIME_TYPE_1987 ? 2 : 1))
+			m_open = true;
+		if (cycle == (wide ? 101 : 93))
+			m_open = false;
+	}
+	return start || (phase == 0 && BIT(m_delay, 0));
+}
+
+
+
+//-------------------------------------------------
+//  end_scanline - returns how far to advance the
+//  count of scanlines
+//
+//  The 1986 GIME counts scanlines by the starts of
+//  the picture, so a scanline without one makes the
+//  frame longer, and one with two makes it shorter.
+//  Luc Dion's GIMEOVR reports this from a real 1986
+//  GIME, and that it does not happen on a 1987.
+//-------------------------------------------------
+
+int gime_device::end_scanline()
+{
+	const bool wide = !m_legacy_video && (m_scanline_ff99 & 0x04);
+	int count = 1;
+
+	m_picture_start = wide ? WIDE_BORDER : NARROW_BORDER;
+	m_picture_end = SCREEN_WIDTH - m_picture_start;
+	m_next_picture_open = false;
+
+	bool width_changed = false;
+	for (int i = 0; i < m_resolution_change_count; i++)
+		width_changed = width_changed || ((m_resolution_changes[i].m_ff99_value ^ m_scanline_ff99) & 0x04);
+
+	if (!m_legacy_video && (m_picture_open || width_changed))
+	{
+		m_picture_start = m_picture_open ? 0 : SCREEN_WIDTH;
+		m_picture_end = SCREEN_WIDTH;
+
+		picture_tracker tracker(m_picture_open);
+		uint8_t ff99 = m_scanline_ff99;
+		for (int position = GIME_FIRST_POSITION, change = 0; position < GIME_FIRST_POSITION + GIME_POSITIONS; position++)
+		{
+			while (change < m_resolution_change_count && m_resolution_changes[change].m_position <= position)
+				ff99 = m_resolution_changes[change++].m_ff99_value;
+
+			const bool was_open = tracker.m_open;
+			tracker.step(position, ff99 & 0x04);
+			if (tracker.m_open != was_open)
+				(was_open ? m_picture_end : m_picture_start) = std::clamp(position - GIME_BORDER_POSITION, 0, int(SCREEN_WIDTH));
+		}
+		m_next_picture_open = tracker.m_open;
+
+		// this scanline was counted as if it had one start, unless it was open
+		if (!GIME_TYPE_1987)
+			count = (m_next_picture_open ? 0 : 1) + tracker.m_starts - (m_picture_open ? 0 : 1);
+	}
+	return count;
 }
 
 
@@ -1886,6 +2055,8 @@ void gime_device::record_border_scanline(uint16_t physical_scanline)
 
 void gime_device::record_partial_border_scanline(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock)
 {
+	physical_scanline = std::min<uint16_t>(physical_scanline, std::size(m_scanlines) - 1);
+	m_scanlines_recorded = std::max<uint16_t>(m_scanlines_recorded, physical_scanline + 1);
 	update_border(physical_scanline, start_clock, end_clock);
 	update_value(&m_scanlines[physical_scanline].m_line_in_row, uint8_t(~0));
 }
@@ -2086,6 +2257,8 @@ void gime_device::record_full_body_scanline(uint16_t physical_scanline, uint16_t
 
 void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock)
 {
+	physical_scanline = std::min<uint16_t>(physical_scanline, std::size(m_scanlines) - 1);
+	m_scanlines_recorded = std::max<uint16_t>(m_scanlines_recorded, physical_scanline + 1);
 	if (end_clock >= 228)
 		record_palette(physical_scanline);
 
@@ -2108,6 +2281,8 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			m_horizontal_offset_taken = true;
 		}
 		update_border(physical_scanline, start_clock, end_clock);
+		if (end_clock >= 228 && picture_changed(physical_scanline))
+			record_changed_picture(physical_scanline);
 		return;
 	}
 
@@ -2119,7 +2294,6 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			m_horizontal_offset = m_gime_registers[0x0f];
 		m_horizontal_offset_taken = true;
 		m_horizontal_offset_latched = true;
-		m_resolution_change_count = 0;
 		update_value(&m_scanlines[physical_scanline].m_resolution_changed, uint8_t(0));
 	}
 
@@ -2135,8 +2309,11 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		// start of the line.  When the height gets smaller within a row, the
 		// counter can miss the end and run on, as ROWTEST shows on a real 1986
 		// GIME.  Height code 0 has no bits to match, so it always ends the row.
+		// Without a start of the picture, the 1986 GIME stays on the same row.
 		bool end_of_row;
-		if (m_legacy_video)
+		if (!GIME_TYPE_1987 && m_picture_open)
+			end_of_row = false;
+		else if (m_legacy_video)
 			end_of_row = m_line_in_row >= std::min(m_scanline_lines_per_row, lines_per_row);
 		else if ((m_gime_registers[0x08] & 0x07) == 0x00)
 			end_of_row = true;
@@ -2149,6 +2326,11 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			m_video_position += m_scanline_pitch;
 		}
 		m_row_advance_pending = false;
+	}
+	if (first_capture)
+	{
+		m_previous_scanline_position = m_scanline_position;
+		m_scanline_position = m_video_position;
 	}
 
 	/* update the border first */
@@ -2249,8 +2431,8 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		}
 	}
 
-	if (end_clock >= active_end_clock && m_resolution_change_count > 0 && !m_legacy_video)
-		record_resolution_changes(physical_scanline);
+	if (end_clock >= 228 && picture_changed(physical_scanline))
+		record_changed_picture(physical_scanline);
 
 	/* sanity checks */
 	assert(pitch > 0);
@@ -2269,17 +2451,16 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 
 //-------------------------------------------------
 //  add_resolution_change - note a change made to
-//  the video mode or resolution registers within
-//  active video
+//  the video mode or resolution registers
 //-------------------------------------------------
 
 void gime_device::add_resolution_change(int delay)
 {
-	if (m_legacy_video || !m_horizontal_offset_latched || m_resolution_change_count >= MAX_RESOLUTION_CHANGES)
+	if (m_legacy_video || m_resolution_change_count >= MAX_RESOLUTION_CHANGES)
 		return;
 
 	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
-	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + delay;
+	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_NARROW_VIDEO_POSITION + delay;
 	change.m_ff98_value = m_gime_registers[0x08];
 	change.m_ff99_value = m_gime_registers[0x09];
 }
@@ -2287,9 +2468,39 @@ void gime_device::add_resolution_change(int delay)
 
 
 //-------------------------------------------------
-//  record_resolution_changes - work out the pixels
+//  picture_changed - does this native scanline
+//  need its picture worked out pixel by pixel?
+//-------------------------------------------------
+
+bool gime_device::picture_changed(uint16_t physical_scanline) const
+{
+	if (m_legacy_video)
+		return false;
+
+	uint8_t ff98 = m_scanline_ff98, ff99 = m_scanline_ff99;
+	bool changed = false;
+	for (int i = 0; i < m_resolution_change_count; i++)
+	{
+		const resolution_change &change = m_resolution_changes[i];
+		const int x = change.m_position - GIME_PIXEL_POSITION;
+		if (((change.m_ff98_value ^ ff98) & 0x80) || ((change.m_ff99_value ^ ff99) & 0x1b))
+			changed = changed || (x >= m_picture_start && x < m_picture_end);
+		ff98 = change.m_ff98_value;
+		ff99 = change.m_ff99_value;
+	}
+
+	// the bytes already recorded are for this width
+	const int border = (m_scanlines[physical_scanline].m_ff99_value & 0x04) ? WIDE_BORDER : NARROW_BORDER;
+	return changed || m_picture_open || m_picture_start != border || m_picture_end != SCREEN_WIDTH - border;
+}
+
+
+
+//-------------------------------------------------
+//  record_changed_picture - work out the pixels
 //  of a native scanline whose mode or resolution
-//  changed within active video
+//  changed within the picture, or whose picture
+//  does not start and end where it should
 //
 //  The GIME reads two bytes every eight pixels (at
 //  640 across), and the resolution decides which
@@ -2303,7 +2514,7 @@ void gime_device::add_resolution_change(int delay)
 //  his GIMETORT, and of ROWTEST.
 //-------------------------------------------------
 
-void gime_device::record_resolution_changes(uint16_t physical_scanline)
+void gime_device::record_changed_picture(uint16_t physical_scanline)
 {
 	scanline_record &scanline = m_scanlines[physical_scanline];
 
@@ -2315,22 +2526,16 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 	static constexpr cell_pattern shift_load[4]  = { { 3, 1 }, { 1, 1 }, { 0, 0 }, { 0, 0 } };
 	const auto matches = [] (const cell_pattern &pattern, int cell) { return (cell & pattern.m_mask) == pattern.m_value; };
 
-	// fetching starts this many pixels before the picture, in the fourth of
-	// each eight cells
-	constexpr int LEAD_PIXELS = 15;
-	constexpr int FIRST_CELL = 4;
-
-	const uint8_t start_ff99 = scanline.m_ff99_value;
-	const bool wide = start_ff99 & 0x04;
-	const int width = wide ? 640 : 512;
 	const uint32_t bank_512k = (m_gime_registers[0x0b] & 0x0f) * 0x80000;
 	const uint32_t base_offset = (m_horizontal_offset & 0x7f) * 2;
 
 	// use the graphics bytes already recorded where there are some
-	const int recorded_bytes = (scanline.m_ff98_value & 0x80) ? (4 << BIT(start_ff99, 3, 2)) * (wide ? 5 : 4) : 0;
+	const bool wide = scanline.m_ff99_value & 0x04;
+	const bool normal_start = m_picture_start == (wide ? WIDE_BORDER : NARROW_BORDER);
+	const int recorded_bytes = (normal_start && (scanline.m_ff98_value & 0x80)) ? (4 << BIT(scanline.m_ff99_value, 3, 2)) * (wide ? 5 : 4) : 0;
 	const auto fetch = [&] (int offset) -> uint8_t
 	{
-		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((m_video_position + ((base_offset + offset) & 0xff)) | bank_512k);
+		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((m_scanline_position + ((base_offset + offset) & 0xff)) | bank_512k);
 	};
 
 	bool graphics = false, attributes = false;
@@ -2357,7 +2562,7 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 			underline = underline_line(ff98);
 		}
 	};
-	set_resolution(scanline.m_ff98_value, start_ff99);
+	set_resolution(m_scanline_ff98, m_scanline_ff99);
 
 	// a byte loads into the shifter with its first dot in the lowest bits, so
 	// after a color depth change, what is left of it comes out in another order
@@ -2371,7 +2576,15 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 		}
 	};
 
-	int word = 0;
+	// the GIME fetches the picture, and otherwise refreshes memory
+	const auto is_fetching = [] (int position)
+	{
+		return position >= 16 * 8 + (GIME_TYPE_1987 ? 8 : 4) && position < 109 * 8 + (GIME_TYPE_1987 ? 8 : 4);
+	};
+
+	const int refresh_line = scanline_count() + GIME_FIRST_SCANLINE;
+
+	uint8_t word = m_fetch_word;
 	bool advance = true;
 	uint8_t fetched[2] = { 0, 0 };
 	uint8_t held = 0;               // graphics, or the attributes of text
@@ -2382,8 +2595,9 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 	// move to the next two bytes when the clock for the row size rises
 	const auto clock_word = [&] (int size, int cell, int phase)
 	{
+		// outside the picture and side borders, this runs at its full rate
 		bool new_advance;
-		switch (size)
+		switch (is_fetching(cell * 8 + phase) ? size : 3)
 		{
 			case 0:     new_advance = BIT(cell, 2);     break;
 			case 1:     new_advance = !BIT(cell, 1);    break;
@@ -2395,29 +2609,36 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 		advance = new_advance;
 	};
 
+	bool rate_changed = false;
+	int end_dot_shift = dot_shift;
 	int change = 0;
-	for (int pixel = -LEAD_PIXELS; pixel < MAX_BODY_PIXELS; pixel++)
+	picture_tracker tracker(m_picture_open);
+	for (int position = GIME_FIRST_POSITION; position < GIME_FIRST_POSITION + GIME_POSITIONS; position++)
 	{
-		const int cell = (pixel + LEAD_PIXELS) / 8 + FIRST_CELL;
-		const int phase = (pixel + LEAD_PIXELS) & 7;
+		const int cell = position / 8;
+		const int phase = position & 7;
 
-		// changes after the picture don't move its end
-		while (change < m_resolution_change_count && pixel < width && m_resolution_changes[change].m_position + (wide ? 64 : 0) <= pixel)
+		while (change < m_resolution_change_count && m_resolution_changes[change].m_position <= position)
 		{
 			// The row size of text depends on two bits of $FF99.  When one
 			// clears as the other sets, both are clear for a moment, which
 			// selects the smaller sizes and can clock the address once more.
 			// ROWTEST shows this on real 1986 and 1987 GIMEs.
 			const resolution_change &next = m_resolution_changes[change++];
-			const bool was_text = !graphics;
+			const bool was_graphics = graphics;
 			const uint8_t old_ff99 = current_ff99;
 			set_resolution(next.m_ff98_value, next.m_ff99_value);
-			if (was_text && !graphics && ((old_ff99 ^ current_ff99) & 0x11) == 0x11 && BIT(old_ff99, 4) != BIT(old_ff99, 0))
+			if (!was_graphics && !graphics && ((old_ff99 ^ current_ff99) & 0x11) == 0x11 && BIT(old_ff99, 4) != BIT(old_ff99, 0))
 			{
 				clock_word(0, cell, phase);
 				clock_word(1, cell, phase);
 			}
+			const int x = position - GIME_PIXEL_POSITION;
+			if (x >= m_picture_start && x < m_picture_end && (was_graphics != graphics || ((old_ff99 ^ current_ff99) & 0x1b)))
+				rate_changed = true;
 		}
+		if (position - GIME_PIXEL_POSITION == m_picture_end - 1)
+			end_dot_shift = dot_shift;
 
 		// text with attributes takes the second byte in the cell after the first
 		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
@@ -2425,17 +2646,35 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 
 		clock_word(row_size, cell, phase);
 
+		// each start of the picture goes back to the first two bytes
+		if (tracker.step(position, current_ff99 & 0x04))
+			word = 0;
+
 		if (phase == 6)
 		{
-			fetched[0] = fetch(word * 2);
-			fetched[1] = fetch(word * 2 + 1);
+			if (is_fetching(position - 2))
+			{
+				fetched[0] = fetch(word * 2);
+				fetched[1] = fetch(word * 2 + 1);
+			}
+			else
+			{
+				// A refresh takes some of the address from the count of scanlines,
+				// and what it reads shows at the left of an open side border.
+				// The 1987 GIME has not moved to the next row yet.
+				const uint32_t position_at_refresh = GIME_TYPE_1987 ? m_previous_scanline_position : m_scanline_position;
+				const uint32_t address = (position_at_refresh & ~0x18) + ((base_offset + word * 2) & 0xff);
+				const uint32_t refresh = (address & ~0x1e0) | (BIT(refresh_line, 1, 3) << 5) | (BIT(refresh_line, 0) << 8) | bank_512k;
+				fetched[0] = *memory_pointer(refresh);
+				fetched[1] = *memory_pointer(refresh | 1);
+			}
 			if (matches(keep_first[row_size], cell))
 				((graphics && row_size < 3) ? held : held_character) = fetched[0];
 		}
 
 		// one dot
 		const int dot_mask = (1 << dot_shift) - 1;
-		if (((pixel + LEAD_PIXELS) & dot_mask) == (11 & dot_mask))
+		if ((position & dot_mask) == (3 & dot_mask))
 		{
 			color = next_color;
 			if (graphics)
@@ -2467,13 +2706,18 @@ void gime_device::record_resolution_changes(uint16_t physical_scanline)
 			}
 		}
 
-		if (pixel >= 0)
-			update_value(&scanline.m_pixels[pixel], color);
+		const int x = position - GIME_PIXEL_POSITION;
+		if (x >= 0 && x < SCREEN_WIDTH)
+			update_value(&scanline.m_pixels[x], color);
 	}
+	m_fetch_word = word;
 
-	// the end of the picture is as late as its last dots
-	const int end_offset = std::min((2 << dot_shift) - 4, MAX_BODY_PIXELS - 640);
-	update_value(&scanline.m_end_offset, int8_t(end_offset));
+	// after a change within the picture, its end is as late as its last dots
+	int picture_end = m_picture_end;
+	if (rate_changed && picture_end < SCREEN_WIDTH)
+		picture_end = std::min(picture_end + (2 << end_dot_shift) - 4, int(SCREEN_WIDTH));
+	update_value(&scanline.m_picture_start, m_picture_start);
+	update_value(&scanline.m_picture_end, int16_t(picture_end));
 	update_value(&scanline.m_resolution_changed, uint8_t(1));
 }
 
@@ -2721,9 +2965,10 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 
 uint32_t gime_device::emit_recorded_pixels(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
 {
-	const uint8_t *data = &scanline->m_pixels[sample_start * 8];
-	for (int i = 0; i < sample_count * 8; i++)
-		pixels[i] = palette[data[i]];
+	const int first = scanline->m_picture_start + sample_start * 8;
+	const int count = std::clamp(scanline->m_picture_end - first, 0, sample_count * 8);
+	for (int i = 0; i < count; i++)
+		pixels[i] = palette[scanline->m_pixels[first + i]];
 	return sample_count * 8;
 }
 
@@ -2753,10 +2998,13 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 		right_border = SCREEN_WIDTH;
 	}
 
-	/* a resolution change can move the end of the picture */
+	/* a resolution change can move the start and end of the picture */
 	const bool resolution_changed = !m_legacy_video && (sample_count > 0) && scanline->m_resolution_changed;
 	if (resolution_changed)
-		right_border += scanline->m_end_offset;
+	{
+		left_border = scanline->m_picture_start;
+		right_border = scanline->m_picture_end;
+	}
 
 	/* left border */
 	for (int x = min_x; x < left_border; x++)
@@ -2926,10 +3174,7 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 		else if (scanline->m_resolution_changed)
 		{
 			/* GIME graphics or text, with changes within the scanline */
-			if (scanline->m_ff99_value & 0x04)
-				render_scanline<84, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
-			else
-				render_scanline<68, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
+			render_scanline<SCREEN_WIDTH / 8, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
 		}
 		else if (scanline->m_ff98_value & 0x80)
 		{

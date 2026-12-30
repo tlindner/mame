@@ -240,6 +240,7 @@ void mc6847_friend_device::device_start()
 	m_wide = false;
 	m_recording_scanline = false;
 	m_physical_scanline = 0;
+	m_display_scanline = 0;
 	m_logical_scanline = 0;
 	m_logical_scanline_zone = 0;
 	m_field_sync = false;
@@ -252,6 +253,7 @@ void mc6847_friend_device::device_start()
 	save_item(NAME(m_wide));
 	save_item(NAME(m_recording_scanline));
 	save_item(NAME(m_physical_scanline));
+	save_item(NAME(m_display_scanline));
 	save_item(NAME(m_logical_scanline));
 	save_item(NAME(m_logical_scanline_zone));
 	save_item(NAME(m_horizontal_sync));
@@ -385,6 +387,9 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 	{
 		LOGMASKED(LOG_SCANLINE, "%s: change_horizontal_sync():  Recording scanline.  line=%d, (vpos,hpos)=(%d,%d), m_physical_scanline=%d\n", describe_context(), line ? 1 : 0, screen().vpos(), screen().hpos(), m_physical_scanline);
 
+		// the GIME can repeat or skip counts, see gime_device::end_scanline
+		const int count = end_scanline();
+
 		// first store the scanline
 		{
 			auto profile2 = g_profiler.start(PROFILER_USER2);
@@ -392,15 +397,15 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 			{
 			case SCANLINE_ZONE_TOP_BORDER:
 			case SCANLINE_ZONE_BOTTOM_BORDER:
-				record_partial_border_scanline(m_physical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
+				record_partial_border_scanline(m_display_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
 				break;
 
 			case SCANLINE_ZONE_BODY:
 				m_recording_scanline = true;
 				if (m_partial_scanline_clocks > 0)
-					record_partial_body_scanline(m_physical_scanline, m_logical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
+					record_partial_body_scanline(m_display_scanline, m_logical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
 				else
-					record_full_body_scanline(m_physical_scanline, m_logical_scanline);
+					record_full_body_scanline(m_display_scanline, m_logical_scanline);
 				m_recording_scanline = false;
 				break;
 
@@ -413,7 +418,7 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 		}
 
 		// advance to next scanline
-		next_scanline();
+		next_scanline(count);
 
 		// and update the field sync timer
 		update_field_sync_timer();
@@ -470,11 +475,12 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_field_sync)
 //  next_scanline
 //-------------------------------------------------
 
-inline void mc6847_friend_device::next_scanline()
+inline void mc6847_friend_device::next_scanline(int count)
 {
 	/* advance to next scanline */
-	m_physical_scanline++;
-	m_logical_scanline++;
+	m_physical_scanline += count;
+	m_logical_scanline += count;
+	m_display_scanline++;
 	m_partial_scanline_clocks = 0;
 
 	/* check for movement into the next "zone" */
@@ -482,6 +488,7 @@ inline void mc6847_friend_device::next_scanline()
 	{
 		/* new frame, starts at top border */
 		m_physical_scanline = 0;
+		m_display_scanline = 0;
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_TOP_BORDER;
 		new_frame();
@@ -653,9 +660,9 @@ void mc6847_friend_device::video_flush()
 
 			m_recording_scanline = true;
 			if (m_logical_scanline_zone == SCANLINE_ZONE_BODY)
-				record_partial_body_scanline(m_physical_scanline, m_logical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
+				record_partial_body_scanline(m_display_scanline, m_logical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
 			else
-				record_partial_border_scanline(m_physical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
+				record_partial_border_scanline(m_display_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
 			m_recording_scanline = false;
 
 			m_partial_scanline_clocks = new_partial_scanline_clocks;

@@ -84,6 +84,7 @@ protected:
 	virtual TIMER_CALLBACK_MEMBER(horizontal_sync_changed) override;
 	virtual void enter_body() override;
 	virtual void enter_bottom_border() override;
+	virtual int end_scanline() override;
 	virtual void field_sync_changed(bool line) override;
 	virtual attotime field_sync_delay() override;
 	virtual attotime horizontal_sync_off_time() override;
@@ -109,10 +110,10 @@ protected:
 	// there can be one for each fast CPU cycle in a scanline
 	static constexpr int MAX_PALETTE_ACCESSES = 114;
 
-	// a write to the video mode or resolution registers within active video
+	// a write to the video mode or resolution registers
 	struct resolution_change
 	{
-		int16_t m_position;     // in screen pixels from the start of narrow active video
+		int16_t m_position;     // in the GIME's count of the scanline, see picture_tracker
 		uint8_t m_ff98_value;
 		uint8_t m_ff99_value;
 	};
@@ -120,8 +121,17 @@ protected:
 	// there can be one for each fast CPU cycle in a scanline
 	static constexpr int MAX_RESOLUTION_CHANGES = 114;
 
-	// widest active video, and how late the picture can end
-	static constexpr int MAX_BODY_PIXELS = 640 + 32;
+	// follows where the picture starts and ends in a scanline
+	struct picture_tracker
+	{
+		picture_tracker(bool open) : m_open(open) { }
+		bool step(int position, bool wide);
+
+		bool m_open;                // showing the picture, not the side borders
+		bool m_starting = false;
+		uint8_t m_delay = 0;
+		int m_starts = 0;
+	};
 
 	struct scanline_record
 	{
@@ -137,8 +147,9 @@ protected:
 		uint8_t m_palette_access_count;
 		palette_access m_palette_accesses[MAX_PALETTE_ACCESSES];
 		uint8_t m_resolution_changed;
-		int8_t m_end_offset;
-		uint8_t m_pixels[MAX_BODY_PIXELS];
+		int16_t m_picture_start;    // these are only used when the above is set
+		int16_t m_picture_end;
+		uint8_t m_pixels[SCREEN_WIDTH];
 	};
 
 	typedef uint32_t (gime_device::*get_data_func)(uint32_t, uint8_t *, uint8_t *);
@@ -207,13 +218,26 @@ protected:
 	bool                        m_horizontal_offset_latched = false;
 	bool                        m_horizontal_offset_taken = false;
 	uint8_t                     m_line_in_row;
-	scanline_record             m_scanlines[25+25+192+26+25];
+	scanline_record             m_scanlines[25+25+192+26+25+1]; // the last is for lines too low to show
+	uint16_t                    m_scanlines_recorded = 0;
+	uint16_t                    m_previous_scanlines_recorded = 0;
 	bool                        m_displayed_rgb;
 
 	// palette state
 	uint8_t                     m_palette[16];
 	palette_access              m_palette_accesses[MAX_PALETTE_ACCESSES];
 	uint8_t                     m_palette_access_count = 0;
+
+	// the picture across the side borders
+	bool                        m_picture_open = false;     // at the start of this scanline
+	bool                        m_next_picture_open = false;
+	int16_t                     m_picture_start = 0;        // in screen pixels, for this scanline
+	int16_t                     m_picture_end = 0;
+	uint8_t                     m_fetch_word = 0;
+	uint32_t                    m_scanline_position = 0;
+	uint32_t                    m_previous_scanline_position = 0;
+	uint8_t                     m_scanline_ff98 = 0;        // settings at the start of this scanline
+	uint8_t                     m_scanline_ff99 = 0;
 
 	// resolution changes within the current scanline
 	resolution_change           m_resolution_changes[MAX_RESOLUTION_CHANGES];
@@ -317,7 +341,9 @@ protected:
 	uint32_t record_scanline_res(int scanline, int32_t start_clock, int32_t end_clock);
 	void record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock);
 	void add_resolution_change(int delay);
-	void record_resolution_changes(uint16_t physical_scanline);
+	void change_horizontal_border(bool was_wide);
+	bool picture_changed(uint16_t physical_scanline) const;
+	void record_changed_picture(uint16_t physical_scanline);
 
 	// rendering sampled graphics
 	typedef uint32_t (gime_device::*emit_samples_proc)(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
