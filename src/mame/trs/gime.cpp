@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders:Nathan Woods
-// thanks-to:Sean Riddle
+// thanks-to:Sean Riddle, Luc Dion, Stephen Dennis
 /*********************************************************************
 
     gime.cpp
@@ -87,6 +87,34 @@
 
     kbchk: Keyboard interrupt test.
            https://github.com/callsop/coco-test
+
+    GIMESCAN, GIMETORT, GIMETST1: Luc Dion's tests of GIME timing, interrupts
+    and changes made within a scanline.
+
+**********************************************************************
+
+    CREDITS
+
+    Much of the timing here comes from Luc Dion's work on real 1986 and 1987
+    GIMEs:
+
+    https://github.com/Frozenbeefpie/gime-measurements
+        Measurements of both chips (CC BY 4.0).  Used for the interrupt,
+        border and field sync timing, the timer, when the video start address
+        is taken, the text blink rate, the 199 line mode, 20 byte rows, color
+        depth 3, and the marks left by palette accesses.  Daniel Spears
+        measured the length of those marks on the 1987 GIME.
+
+    https://github.com/Frozenbeefpie/gime-twins
+        GIME Twins, a model of both chips (MIT License).  Used for the row
+        address and row counter of the 1986 GIME, and for the fetch and shift
+        timing behind mode changes within a scanline.
+
+    GIME Twins credits its equations read from the dies of both chips to
+    Stephen Dennis's gime-die project (MIT License), which also confirmed the
+    text blink rate on the 1986 GIME:
+
+    https://github.com/brazilofmux/gime-die
 
 **********************************************************************/
 
@@ -2226,9 +2254,10 @@ void gime_device::add_resolution_change()
 //  when it starts to shift a byte out, and how
 //  long each dot lasts.  A change affects each of
 //  these from then on, so the picture near it can
-//  repeat, skip or mix data.  Luc Dion worked out
-//  this timing; it matches real 1986 and 1987
-//  GIMEs' captures of his GIMETORT.
+//  repeat, skip or mix data.  This timing follows
+//  Luc Dion's GIME Twins (see CREDITS above); it
+//  matches real 1986 and 1987 GIMEs' captures of
+//  his GIMETORT.
 //-------------------------------------------------
 
 void gime_device::record_resolution_changes(uint16_t physical_scanline)
