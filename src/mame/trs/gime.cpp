@@ -267,6 +267,7 @@ void gime_device::device_start()
 	save_item(NAME(m_timer_stopped));
 	save_item(NAME(m_timer_pending));
 	save_item(NAME(m_is_blinking));
+	save_item(NAME(m_blink_divider));
 	save_item(NAME(m_palette_rotated));
 	save_item(NAME(m_composite_phase_invert));
 	save_item(NAME(m_video_position));
@@ -400,6 +401,7 @@ void gime_device::device_reset()
 	m_irq = 0x00;
 	m_firq = 0x00;
 	m_is_blinking = false;
+	m_blink_divider = false;
 
 	m_legacy_video = false;
 	m_scanline_pitch = 0;
@@ -573,8 +575,10 @@ TIMER_CALLBACK_MEMBER(gime_device::timer_elapsed)
 
 void gime_device::expire_timer(bool stop)
 {
-	/* change the blinking value - note that we don't have to use update_value() */
-	m_is_blinking = !m_is_blinking;
+	/* change the blinking value on every second expiry - note that we don't have to use update_value() */
+	m_blink_divider = !m_blink_divider;
+	if (!m_blink_divider)
+		m_is_blinking = !m_is_blinking;
 
 	/* twiddle the timer interrupt, leaving it active if the timer stops */
 	set_interrupt_value(INTERRUPT_TMR, true);

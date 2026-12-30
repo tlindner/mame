@@ -159,6 +159,7 @@ protected:
 	bool                        m_timer_stopped;    // stopped at zero, output held active
 	bool                        m_timer_pending;    // next tick loads the counter
 	bool                        m_is_blinking;
+	bool                        m_blink_divider;
 	bool                        m_composite_phase_invert;
 
 	// video state
