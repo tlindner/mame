@@ -602,7 +602,7 @@ void gime_device::reset_timer()
 		{
 			// the slow timer of the 1987 GIME stops at once if the CPU is
 			// slow or HS is low; otherwise the next tick stops the timer
-			const bool fast_cpu = m_sam_state & (SAM_STATE_R0|SAM_STATE_R1);
+			const bool fast_cpu = m_sam_state & SAM_STATE_R1;
 			if (GIME_TYPE_1987 && timer_type() == GIME_TIMER_63USEC && (!fast_cpu || !hs_r()))
 			{
 				m_gime_clock_timer->adjust(attotime::never);
@@ -1260,6 +1260,10 @@ inline void gime_device::write_palette_register(offs_t offset, uint8_t data)
 
 inline void gime_device::write_sam_register(offs_t offset)
 {
+	// The GIME has no address dependent rate, and ignores $FFD6-$FFD7
+	if ((offset >> 1) == 11)
+		return;
+
 	/* change the SAM state */
 	uint16_t xorval = alter_sam_state(offset);
 
@@ -1270,7 +1274,7 @@ inline void gime_device::write_sam_register(offs_t offset)
 	// Changing the clock in the middle of a time slice would also change the
 	// length of the cycles already run in it, putting the CPU out of step
 	// with the video timing, so end the slice first.
-	if (xorval & (SAM_STATE_R1|SAM_STATE_R0))
+	if (xorval & SAM_STATE_R1)
 		m_cpu_clock_timer->adjust(attotime::zero);
 
 	if (xorval & (SAM_STATE_F6|SAM_STATE_F5|SAM_STATE_F4|SAM_STATE_F3|SAM_STATE_F2|SAM_STATE_F1|SAM_STATE_F0))
@@ -1308,11 +1312,11 @@ inline void gime_device::write_sam_register(offs_t offset)
 			(m_sam_state & (SAM_STATE_M0|SAM_STATE_M1)) >> 9);
 	}
 
-	if (xorval & (SAM_STATE_R0|SAM_STATE_R1))
+	if (xorval & SAM_STATE_R1)
 	{
-		LOGRBITS("%s: SAM R Bits: $%02x\n",
+		LOGRBITS("%s: SAM R1 Bit: $%02x\n",
 			describe_context(),
-			(m_sam_state & (SAM_STATE_R0|SAM_STATE_R1)) >> 11);
+			(m_sam_state & SAM_STATE_R1) >> 12);
 	}
 }
 
