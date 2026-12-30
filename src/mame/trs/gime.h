@@ -75,7 +75,6 @@ protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
-	virtual void device_pre_save() override;
 	virtual void device_post_load() override;
 	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
@@ -96,6 +95,20 @@ protected:
 protected:
 	typedef mc6847_friend_device super;
 
+	// a CPU access to a palette register, in screen pixels
+	struct palette_access
+	{
+		int16_t m_start;        // the register shows instead of the picture from here
+		int16_t m_change;       // a write takes effect here
+		int16_t m_end;          // the picture shows again from here
+		uint8_t m_index;
+		uint8_t m_previous;
+		uint8_t m_color;
+	};
+
+	// there can be one for each fast CPU cycle in a scanline
+	static constexpr int MAX_PALETTE_ACCESSES = 114;
+
 	struct scanline_record
 	{
 		uint8_t m_border[SCREEN_WIDTH];
@@ -106,7 +119,9 @@ protected:
 		uint8_t m_ff99_value;
 		uint8_t m_mode[160];
 		uint8_t m_data[160];
-		uint16_t m_palette[160];
+		uint8_t m_palette[16];
+		uint8_t m_palette_access_count;
+		palette_access m_palette_accesses[MAX_PALETTE_ACCESSES];
 	};
 
 	typedef uint32_t (gime_device::*get_data_func)(uint32_t, uint8_t *, uint8_t *);
@@ -114,15 +129,15 @@ protected:
 	class palette_resolver
 	{
 	public:
-		palette_resolver(gime_device &gime, const pixel_t *palette);
-		const pixel_t *get_palette(uint16_t palette_rotation);
+		palette_resolver(const pixel_t *palette);
+		const pixel_t *get_palette(const uint8_t *colors);
 		pixel_t lookup(uint8_t color);
 
 	private:
-		gime_device &m_gime;
 		const pixel_t *m_palette;
 		pixel_t m_resolved_palette[16];
-		int m_current_resolved_palette;
+		uint8_t m_resolved_colors[16];
+		bool m_resolved;
 	};
 
 	enum
@@ -177,9 +192,9 @@ protected:
 	bool                        m_displayed_rgb;
 
 	// palette state
-	uint8_t                     m_palette_rotated[1024][16];
-	uint16_t                    m_palette_rotated_position;
-	bool                        m_palette_rotated_position_used;
+	uint8_t                     m_palette[16];
+	palette_access              m_palette_accesses[MAX_PALETTE_ACCESSES];
+	uint8_t                     m_palette_access_count = 0;
 
 	// incidentals
 	required_device<cpu_device> m_maincpu;
@@ -210,6 +225,8 @@ protected:
 	void write_gime_register(offs_t offset, uint8_t data);
 	void write_mmu_register(offs_t offset, uint8_t data);
 	void write_palette_register(offs_t offset, uint8_t data);
+	void add_palette_access(uint8_t index, uint8_t previous, uint8_t color);
+	void record_palette(uint16_t physical_scanline);
 	void write_sam_register(offs_t offset);
 
 	// memory

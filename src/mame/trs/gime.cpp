@@ -120,6 +120,10 @@ static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 42;
 // GIMEs' captures of Luc Dion's GIMETORT.
 static constexpr int GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS = 6;
 
+// Palette and border color changes show this many pixels (at 640 across) later
+// than the above, from real captures of Luc Dion's GIMETORT.
+static constexpr int GIME_COLOR_CHANGE_DELAY = 2;
+
 // HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
 // scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
 // edges, field sync, VBORD and the line-rate timer against this falling edge.
@@ -274,7 +278,14 @@ void gime_device::device_start()
 	save_item(NAME(m_timer_pending));
 	save_item(NAME(m_is_blinking));
 	save_item(NAME(m_blink_divider));
-	save_item(NAME(m_palette_rotated));
+	save_item(NAME(m_palette));
+	save_item(NAME(m_palette_access_count));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_start));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_change));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_end));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_index));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_previous));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_color));
 	save_item(NAME(m_composite_phase_invert));
 	save_item(NAME(m_video_position));
 	save_item(NAME(m_scanline_pitch));
@@ -286,8 +297,6 @@ void gime_device::device_start()
 	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
 	save_item(NAME(m_legacy_video));
-	save_item(NAME(m_palette_rotated_position));
-	save_item(NAME(m_palette_rotated_position_used));
 
 	for (int i = 0; i < std::size(m_scanlines); i++)
 	{
@@ -300,6 +309,13 @@ void gime_device::device_start()
 		save_item(NAME(m_scanlines[i].m_mode), i);
 		save_item(NAME(m_scanlines[i].m_data), i);
 		save_item(NAME(m_scanlines[i].m_palette), i);
+		save_item(NAME(m_scanlines[i].m_palette_access_count), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_start), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_change), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_end), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_index), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_previous), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_color), i);
 	}
 }
 
@@ -397,9 +413,8 @@ void gime_device::device_reset()
 		m_mmu[i] = m_mmu[i + 8] = 56 + i;
 
 	/* initialize palette */
-	memset(m_palette_rotated, 0, sizeof(m_palette_rotated));
-	m_palette_rotated_position = 0;
-	m_palette_rotated_position_used = false;
+	memset(m_palette, 0, sizeof(m_palette));
+	m_palette_access_count = 0;
 
 	/* clear SAM state */
 	m_sam_state = 0x0000;
@@ -432,20 +447,6 @@ void gime_device::device_reset()
 
 
 //-------------------------------------------------
-//  device_pre_save - device-specific pre save
-//-------------------------------------------------
-
-void gime_device::device_pre_save()
-{
-	super::device_pre_save();
-
-	// copy to palette rotation position zero
-	for (offs_t i = 0; i < 16; i++)
-		m_palette_rotated[0][i] = m_palette_rotated[m_palette_rotated_position][i];
-}
-
-
-//-------------------------------------------------
 //  device_post_load - device-specific post load
 //-------------------------------------------------
 
@@ -455,10 +456,6 @@ void gime_device::device_post_load()
 	update_cart_rom();
 	update_memory();
 	update_cpu_clock();
-
-	// we update to position zero
-	m_palette_rotated_position = 0;
-	m_palette_rotated_position_used = false;
 }
 
 
@@ -926,7 +923,9 @@ inline uint8_t gime_device::read_palette_register(offs_t offset)
 	//  POKE&HFFB1,0:PRINTPEEK(&HFFB1)      returns 64
 	//
 	// This is because of the floating bus
-	return m_palette_rotated[m_palette_rotated_position][offset & 0x0f] | (read_floating_bus() & 0xc0);
+	const uint8_t color = m_palette[offset & 0x0f];
+	add_palette_access(offset & 0x0f, color, color);
+	return color | (read_floating_bus() & 0xc0);
 }
 
 
@@ -1256,29 +1255,74 @@ inline void gime_device::write_palette_register(offs_t offset, uint8_t data)
 
 	LOGPALETTE("%s: CoCo3 Palette: $%04x <== $%02x\n", describe_context(), offset + 0xffB0, data);
 
-	/* has this entry changed? */
-	if (m_palette_rotated[m_palette_rotated_position][offset] != data)
-	{
-		// Capture elapsed pixels before changing the palette they use.
+	// capture the video data fetched so far
+	if (m_palette[offset] != data)
 		video_flush();
 
-		/* do we need to rotate the palette? */
-		if (m_palette_rotated_position_used)
-		{
-			/* identify the new position */
-			uint16_t new_palette_rotated_position = (m_palette_rotated_position + 1) % std::size(m_palette_rotated);
+	add_palette_access(offset, m_palette[offset], data);
+	m_palette[offset] = data;
+}
 
-			/* copy the palette */
-			for (int i = 0; i < std::size(m_palette_rotated[0]); i++)
-				m_palette_rotated[new_palette_rotated_position][i] = m_palette_rotated[m_palette_rotated_position][i];
 
-			/* and advance */
-			m_palette_rotated_position = new_palette_rotated_position;
-			m_palette_rotated_position_used = false;
-		}
 
-		/* record the change */;
-		m_palette_rotated[m_palette_rotated_position][offset] = data;
+//-------------------------------------------------
+//  add_palette_access - note where on the current
+//  scanline the CPU accesses a palette register
+//-------------------------------------------------
+
+void gime_device::add_palette_access(uint8_t index, uint8_t previous, uint8_t color)
+{
+	if (machine().side_effects_disabled() || m_palette_access_count >= MAX_PALETTE_ACCESSES)
+		return;
+
+	// The CPU takes over the palette's address lines for the access, so the
+	// picture shows the register's color instead of its own.  This lasts for
+	// a CPU cycle on the 1986 GIME, and 3/4 of one on the 1987 GIME.  At the
+	// fast rate, GIMETORT gives its position.  At the slow rate only its
+	// length is known, so it is assumed to end as late after the cycle.
+	const int cycle = (m_sam_state & SAM_STATE_R1) ? 8 : 16;
+	const int active_clock = m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK;
+	const int position = clocks_since_scanline_start() / 2 - active_clock * 4 + NARROW_BORDER;
+
+	palette_access &access = m_palette_accesses[m_palette_access_count++];
+	access.m_start = position + 8 - cycle;
+	access.m_change = position + GIME_COLOR_CHANGE_DELAY;
+	access.m_end = access.m_start + (GIME_TYPE_1987 ? cycle * 3 / 4 : cycle);
+	access.m_index = index;
+	access.m_previous = previous;
+	access.m_color = color;
+}
+
+
+
+//-------------------------------------------------
+//  record_palette - record the palette at the
+//  start of a completed scanline, and the accesses
+//  made to it since
+//-------------------------------------------------
+
+void gime_device::record_palette(uint16_t physical_scanline)
+{
+	scanline_record &scanline = m_scanlines[physical_scanline];
+
+	// undo this scanline's writes to find the palette it started with
+	uint8_t colors[16];
+	std::copy_n(m_palette, 16, colors);
+	for (int i = m_palette_access_count - 1; i >= 0; i--)
+		colors[m_palette_accesses[i].m_index] = m_palette_accesses[i].m_previous;
+
+	for (int i = 0; i < 16; i++)
+		update_value(&scanline.m_palette[i], colors[i]);
+	update_value(&scanline.m_palette_access_count, m_palette_access_count);
+	for (int i = 0; i < m_palette_access_count; i++)
+	{
+		const palette_access &access = m_palette_accesses[i];
+		update_value(&scanline.m_palette_accesses[i].m_start, access.m_start);
+		update_value(&scanline.m_palette_accesses[i].m_change, access.m_change);
+		update_value(&scanline.m_palette_accesses[i].m_end, access.m_end);
+		update_value(&scanline.m_palette_accesses[i].m_index, access.m_index);
+		update_value(&scanline.m_palette_accesses[i].m_previous, access.m_previous);
+		update_value(&scanline.m_palette_accesses[i].m_color, access.m_color);
 	}
 }
 
@@ -1508,6 +1552,7 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 		m_row_advance_pending = (m_scanline_pitch != 0);
 		m_horizontal_offset_latched = false;
 		m_horizontal_offset_taken = false;
+		m_palette_access_count = 0;
 	}
 
 	// HBORD starts at the end of the active area
@@ -1708,8 +1753,9 @@ void gime_device::update_border(uint16_t physical_scanline, int32_t start_clock,
 		border = m_gime_registers[0x0a] & 0x3f;
 	}
 	const int active_clock = m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK;
-	const int first_pixel = std::clamp((start_clock - active_clock) * 4 + NARROW_BORDER, 0, SCREEN_WIDTH);
-	const int last_pixel = std::clamp((end_clock - active_clock) * 4 + NARROW_BORDER, 0, SCREEN_WIDTH);
+	const int left_pixel = NARROW_BORDER + (m_legacy_video ? 0 : GIME_COLOR_CHANGE_DELAY);
+	const int first_pixel = std::clamp((start_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
+	const int last_pixel = std::clamp((end_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
 	for (int x = first_pixel; x < last_pixel; x++)
 	{
 		update_value(&m_scanlines[physical_scanline].m_border[x], border);
@@ -1851,7 +1897,6 @@ inline uint32_t gime_device::record_scanline_res(int scanline, int32_t start_clo
 		if (record_mode)
 			update_value(&m_scanlines[scanline].m_mode[column], mode);
 		update_value(&m_scanlines[scanline].m_data[column], data);
-		update_value(&m_scanlines[scanline].m_palette[column], m_palette_rotated_position);
 	}
 
 	return offset;
@@ -1932,6 +1977,9 @@ void gime_device::record_full_body_scanline(uint16_t physical_scanline, uint16_t
 
 void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock)
 {
+	if (end_clock >= 228)
+		record_palette(physical_scanline);
+
 	// Native fetch and decode formats are stored per scanline.  Keep later
 	// partial captures in that same format rather than reinterpreting bytes
 	// already fetched before a trailing graphics/text or resolution change.
@@ -1997,9 +2045,6 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 
 	/* set the line in row */
 	update_value(&m_scanlines[physical_scanline].m_line_in_row, m_line_in_row);
-
-	/* we're using this palette rotation */
-	m_palette_rotated_position_used = true;
 
 	uint32_t pitch = 0;
 	if (m_legacy_video)
@@ -2380,44 +2425,82 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 	uint8_t artifact_modes[256]{};
 	pixel_t artifact_colors[256][2]{};
 
-	/* body */
+	/* body - draw all of it for each palette used, and keep the part where that palette applies */
 	const pixel_t *resolved_palette = nullptr;
-	for (int x = 0, pixel_position = 0; x < sample_count; )
+	const palette_access *const accesses = scanline->m_palette_accesses;
+	const int access_count = scanline->m_palette_access_count;
+	const int body_width = right_border - left_border;
+	uint8_t colors[16];
+	std::copy_n(scanline->m_palette, 16, colors);
+	for (int first_pixel = 0, access = 0; first_pixel < body_width; )
 	{
-		/* determine how many bytes exist for which the mode is identical */
-		int x2 = x + 1;
-		while ((x2 < sample_count) && (scanline->m_mode[x] == scanline->m_mode[x2]) && (scanline->m_palette[x] == scanline->m_palette[x2]))
-			x2++;
+		/* apply the changes made so far */
+		for ( ; (access < access_count) && (accesses[access].m_change - left_border <= first_pixel); access++)
+			colors[accesses[access].m_index] = accesses[access].m_color;
 
-		/* resolve the palette */
-		resolved_palette = resolver->get_palette(scanline->m_palette[x]);
-
-		/* emit the samples, with a (hopefully) aggressively inlined function */
-		const uint32_t pixel_count = ((*this).*(emit_samples))(scanline, x, x2 - x, &pixels[pixel_position], resolved_palette, pixel_position);
-
-		if (artifacting)
+		/* find the next one */
+		int last_pixel = body_width;
+		for (int i = access; i < access_count; i++)
 		{
-			// GIME output has two pixels per legacy artifact sample.
-			const unsigned start = std::min<unsigned>(pixel_position / 2, 256);
-			const unsigned end = std::min<unsigned>((pixel_position + pixel_count) / 2, 256);
-			for (unsigned i = start; i < end; i++)
+			if (accesses[i].m_color != accesses[i].m_previous)
 			{
-				const uint8_t mode = (scanline->m_mode[x] & ~MODE_CSS) | scanline->m_css[i * 2];
-				artifact_modes[i] = mode;
-				artifact_colors[i][0] = resolved_palette[(mode & MODE_CSS) ? 10 : 8];
-				artifact_colors[i][1] = resolved_palette[(mode & MODE_CSS) ? 11 : 9];
+				last_pixel = std::min(body_width, accesses[i].m_change - left_border);
+				break;
 			}
 		}
-		pixel_position += pixel_count;
 
-		/* update x */
-		x = x2;
+		/* resolve the palette */
+		resolved_palette = resolver->get_palette(colors);
+
+		pixel_t buffer[SCREEN_WIDTH];
+		pixel_t *const output = (last_pixel - first_pixel < body_width) ? buffer : pixels;
+		for (int x = 0, pixel_position = 0; x < sample_count; )
+		{
+			/* determine how many bytes exist for which the mode is identical */
+			int x2 = x + 1;
+			while ((x2 < sample_count) && (scanline->m_mode[x] == scanline->m_mode[x2]))
+				x2++;
+
+			/* emit the samples, with a (hopefully) aggressively inlined function */
+			const uint32_t pixel_count = ((*this).*(emit_samples))(scanline, x, x2 - x, &output[pixel_position], resolved_palette, pixel_position);
+
+			if (artifacting)
+			{
+				// GIME output has two pixels per legacy artifact sample.
+				const unsigned start = std::min<unsigned>(std::max(pixel_position, first_pixel) / 2, 256);
+				const unsigned end = std::min<unsigned>(std::min<int>(pixel_position + pixel_count, last_pixel) / 2, 256);
+				for (unsigned i = start; i < end; i++)
+				{
+					const uint8_t mode = (scanline->m_mode[x] & ~MODE_CSS) | scanline->m_css[i * 2];
+					artifact_modes[i] = mode;
+					artifact_colors[i][0] = resolved_palette[(mode & MODE_CSS) ? 10 : 8];
+					artifact_colors[i][1] = resolved_palette[(mode & MODE_CSS) ? 11 : 9];
+				}
+			}
+			pixel_position += pixel_count;
+
+			/* update x */
+			x = x2;
+		}
+
+		if (output == buffer)
+			std::copy(&buffer[first_pixel], &buffer[last_pixel], &pixels[first_pixel]);
+		first_pixel = last_pixel;
 	}
 
 	/* artifacting */
 	if (artifacting)
 	{
 		m_artifacter.process_artifacts<2>(pixels, scanline->m_mode[0], resolved_palette, artifact_modes, artifact_colors);
+	}
+
+	/* marks left by palette accesses */
+	for (int i = 0; i < access_count; i++)
+	{
+		const int start = std::max(accesses[i].m_start - left_border, 0);
+		const int end = std::min(accesses[i].m_end - left_border, body_width);
+		for (int x = start; x < end; x++)
+			pixels[x] = resolver->lookup((x < accesses[i].m_change - left_border) ? accesses[i].m_previous : accesses[i].m_color);
 	}
 }
 
@@ -2433,7 +2516,7 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 	int max_x = USE_HORIZONTAL_CLIP ? cliprect.right() : (SCREEN_WIDTH - 1);
 	int min_y = cliprect.top();
 	int max_y = cliprect.bottom();
-	palette_resolver resolver(*this, palette);
+	palette_resolver resolver(palette);
 
 	/* if the video didn't change, indicate as much */
 	if (!has_video_changed())
@@ -2629,12 +2712,12 @@ void gime_device::decode_gime_font_rom(const uint8_t *raw_rom, uint8_t dest[][12
 //  palette_resolver::palette_resolver
 //-------------------------------------------------
 
-inline gime_device::palette_resolver::palette_resolver(gime_device &gime, const pixel_t *palette)
-	: m_gime(gime)
-	, m_palette(palette)
+inline gime_device::palette_resolver::palette_resolver(const pixel_t *palette)
+	: m_palette(palette)
 {
 	memset(m_resolved_palette, 0, sizeof(m_resolved_palette));
-	m_current_resolved_palette = -1;
+	memset(m_resolved_colors, 0, sizeof(m_resolved_colors));
+	m_resolved = false;
 }
 
 
@@ -2643,13 +2726,14 @@ inline gime_device::palette_resolver::palette_resolver(gime_device &gime, const 
 //  palette_resolver::get_palette
 //-------------------------------------------------
 
-inline const gime_device::pixel_t *gime_device::palette_resolver::get_palette(uint16_t palette_rotation)
+inline const gime_device::pixel_t *gime_device::palette_resolver::get_palette(const uint8_t *colors)
 {
-	if (UNEXPECTED(m_current_resolved_palette != palette_rotation))
+	if (UNEXPECTED(!m_resolved || memcmp(m_resolved_colors, colors, sizeof(m_resolved_colors))))
 	{
 		for (int i = 0; i < 16; i++)
-			m_resolved_palette[i] = lookup(m_gime.m_palette_rotated[palette_rotation][i]);
-		m_current_resolved_palette = palette_rotation;
+			m_resolved_palette[i] = lookup(colors[i]);
+		memcpy(m_resolved_colors, colors, sizeof(m_resolved_colors));
+		m_resolved = true;
 	}
 	return m_resolved_palette;
 }
