@@ -58,7 +58,7 @@ INTERRUPT_VECTOR:
 NEG8:
 	@m_temp.b.l = read_operand();
 	m_temp.b.l = set_flags(CC_NZVC, (uint8_t)0, m_temp.b.l, -m_temp.b.l);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -71,7 +71,7 @@ COM8:
 	m_cc &= ~CC_V;
 	m_cc |= CC_C;
 	m_temp.b.l = set_flags(CC_NZ, (uint8_t) ~m_temp.b.l);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -84,7 +84,7 @@ LSR8:
 	m_cc &= ~CC_C;
 	m_cc |= (m_temp.b.l & 1) ? CC_C : 0;
 	m_temp.b.l = set_flags<uint8_t>(CC_NZ, m_temp.b.l >> 1);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -95,7 +95,7 @@ LSR8:
 ROR8:
 	@m_temp.b.l = read_operand();
 	m_temp.b.l = set_flags<uint8_t>(CC_NZ, rotate_right(m_temp.b.l));
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -108,7 +108,7 @@ ASR8:
 	m_cc &= ~CC_C;
 	m_cc |= (m_temp.b.l & 1) ? CC_C : 0;
 	m_temp.b.l = set_flags<uint8_t>(CC_NZ, ((int8_t) m_temp.b.l) >> 1);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -119,7 +119,7 @@ ASR8:
 ASL8:
 	@m_temp.b.l = read_operand();
 	m_temp.b.l = set_flags<uint8_t>(CC_NZVC, m_temp.b.l, m_temp.b.l, m_temp.b.l << 1);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -130,7 +130,7 @@ ASL8:
 ROL8:
 	@m_temp.b.l = read_operand();
 	m_temp.b.l = set_flags<uint8_t>(CC_NZV, m_temp.b.l, m_temp.b.l, rotate_left(m_temp.b.l));
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() || !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -376,7 +376,7 @@ ADD16:
 	@m_temp.b.h = read_operand(0);
 	@m_temp.b.l = read_operand(1);
 	regop16().w = set_flags(CC_NZVC, regop16().w, m_temp.w, regop16().w + m_temp.w);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() && !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -387,7 +387,7 @@ SUB16:
 	@m_temp.b.h = read_operand(0);
 	@m_temp.b.l = read_operand(1);
 	regop16().w = set_flags(CC_NZVC, regop16().w, m_temp.w, regop16().w - m_temp.w);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() && !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;
@@ -398,7 +398,7 @@ CMP16:
 	@m_temp.b.h = read_operand(0);
 	@m_temp.b.l = read_operand(1);
 	m_alu16_result = set_flags(CC_NZVC, regop16().w, m_temp.w, regop16().w - m_temp.w);
-	if(!hd6309_native_mode())
+	if(!hd6309_native_mode() && !is_register_addressing_mode())
 	{
 		@dummy_read_opcode_arg(0);
 		;

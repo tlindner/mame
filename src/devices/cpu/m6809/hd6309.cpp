@@ -436,7 +436,7 @@ inline void hd6309_device::bittest_set(bool result)
 		bittest_register() |= (1 << ((m_temp_im >> 0) & 0x07));
 	else
 		bittest_register() &= ~(1 << ((m_temp_im >> 0) & 0x07));
-	eat(4);
+	eat(1);
 }
 
 
@@ -647,17 +647,14 @@ void hd6309_device::muld()
 
 bool hd6309_device::divq()
 {
-	// internal execution base cycles (excludes addressing mode fetch): 24 native, 25 emulation
-	int target_cycles = hd6309_native_mode() ? 24 : 25;
+	// internal execution base cycles (excludes addressing mode fetch)
+	int target_cycles = 30;
 
 	// check for divide by zero
 	if (m_temp.w == 0)
 	{
-		if (!hd6309_native_mode())
-		{
-			target_cycles -= 2;
-		}
-		eat(target_cycles);
+		// the division is skipped; the trap accounts for the rest
+		eat(2);
 		return false;
 	}
 
@@ -695,7 +692,7 @@ bool hd6309_device::divq()
 		{
 			m_cc |= CC_N;
 		}
-		target_cycles -= 13; // range overflow: -13 cycles
+		target_cycles -= 21; // range overflow: -21 cycles
 		eat(target_cycles);
 		return true;
 	}
@@ -731,7 +728,6 @@ bool hd6309_device::divq()
 	else
 	{
 		m_cc |= (CC_N | CC_V);
-		target_cycles -= 1; // 2's complement overflow: -1 cycle
 	}
 
 	eat(target_cycles);
@@ -745,17 +741,14 @@ bool hd6309_device::divq()
 
 bool hd6309_device::divd()
 {
-	// internal execution base cycles (excludes addressing mode fetch): 24 native, 25 emulation
-	int target_cycles = hd6309_native_mode() ? 24 : 25;
+	// internal execution base cycles (excludes addressing mode fetch)
+	int target_cycles = 22;
 
 	// check for divide by zero
 	if (m_temp.b.l == 0)
 	{
-		if (!hd6309_native_mode())
-		{
-			target_cycles -= 2; // emulation mode div-by-zero is 23 internal execution cycles
-		}
-		eat(target_cycles);
+		// the division is skipped; the trap accounts for the rest
+		eat(2);
 		return false;
 	}
 
