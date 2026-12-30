@@ -156,9 +156,8 @@ protected:
 	uint8_t                     m_interrupt_value;
 	uint8_t                     m_irq;
 	uint8_t                     m_firq;
-	uint8_t                     m_irq_events;
-	uint8_t                     m_firq_events;
-	uint16_t                    m_timer_value;
+	bool                        m_timer_stopped;    // stopped at zero, output held active
+	bool                        m_timer_pending;    // next tick loads the counter
 	bool                        m_is_blinking;
 	bool                        m_composite_phase_invert;
 
@@ -217,6 +216,7 @@ protected:
 	void interrupt_rising_edge(uint8_t interrupt);
 	void change_gime_irq(uint8_t data);
 	void change_gime_firq(uint8_t data);
+	uint8_t active_interrupt_sources() const;
 
 	ATTR_FORCE_INLINE void set_interrupt_value(uint8_t interrupt, bool value)
 	{
@@ -239,7 +239,9 @@ protected:
 	// timer
 	timer_type_t timer_type();
 	const char *timer_type_string();
+	uint16_t timer_value() const { return ((m_gime_registers[0x04] & 0x0f) << 8) | m_gime_registers[0x05]; }
 	void reset_timer();
+	void expire_timer(bool stop);
 	void schedule_timer(int ticks);
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
 	TIMER_CALLBACK_MEMBER(horizontal_border_interrupt);
@@ -249,6 +251,8 @@ protected:
 	// video
 	bool update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect, const pixel_t *palette);
 	void update_geometry();
+	std::pair<int, int> horizontal_active_area() const;
+	int clocks_since_scanline_start() const;
 	void update_rgb_palette();
 	void update_composite_palette();
 	void update_border(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock);
