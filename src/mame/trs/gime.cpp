@@ -133,12 +133,12 @@ static constexpr int GIME_RESOLUTION_CHANGE_DELAY = GIME_TYPE_1987 ? 3 : 2;
 // edges, field sync, VBORD and the line-rate timer against this falling edge.
 static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
 
-// On the 1987 GIME, the PIA sees HS fall a pixel clock after the GIME counts
-// it.  The edge lands on a CPU cycle boundary, and Craig Allsop's tests need
-// the PIA to see it in the next cycle but the timer to count it in this one.
-// The 1986 GIME needs no delay; Luc Dion's GIMESCAN times HBORD from HS.  The
-// 1987 GIME's HBORD is a cycle too soon there, but correct in Craig's tests.
-static constexpr int GIME_HSYNC_PIA_DELAY_PIXEL_CLOCKS = GIME_TYPE_1987 ? 1 : 0;
+// The GIME counts HS falling and HBORD right on a CPU cycle boundary, but the
+// PIA sees HS fall, and HBORD changes, a pixel clock later, in the next cycle.
+// Craig Allsop's tests need the timer to count HS a cycle before the PIA sees
+// it.  Real 1986 and 1987 GIMEs' captures of ROWTEST, which waits for HS, need
+// the delay on both chips, and Luc Dion's GIMESCAN needs it for HBORD.
+static constexpr int GIME_BORDER_DELAY_PIXEL_CLOCKS = 1;
 
 // VDG clocks of active video in 32- and 40-byte modes
 static constexpr int GIME_ACTIVE_VIDEO_CLOCKS = 128;
@@ -278,6 +278,8 @@ void gime_device::device_start()
 	save_item(NAME(m_interrupt_value));
 	save_item(NAME(m_irq));
 	save_item(NAME(m_firq));
+	save_item(NAME(m_new_irq));
+	save_item(NAME(m_new_firq));
 	save_item(NAME(m_timer_stopped));
 	save_item(NAME(m_timer_pending));
 	save_item(NAME(m_is_blinking));
@@ -885,13 +887,13 @@ inline uint8_t gime_device::read_gime_register(offs_t offset)
 	switch(offset)
 	{
 		case 2: // $FF92 - read pending IRQs
-			result = m_irq;
-			change_gime_irq(0x00);
+			result = m_irq & ~unseen_interrupts(m_new_irq);
+			change_gime_irq(m_irq & ~result);
 			break;
 
 		case 3: // $FF93 - read pending FIRQs
-			result = m_firq;
-			change_gime_firq(0x00);
+			result = m_firq & ~unseen_interrupts(m_new_firq);
+			change_gime_firq(m_firq & ~result);
 			break;
 
 #ifdef NOPE_NOT_READABLE
@@ -1596,7 +1598,7 @@ std::pair<int, int> gime_device::horizontal_active_area() const
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
 	const int start = GIME_LEGACY_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int length = wide ? GIME_WIDE_ACTIVE_VIDEO_CLOCKS : GIME_ACTIVE_VIDEO_CLOCKS;
-	return std::make_pair(start * 8, (start + length) * 8);
+	return std::make_pair(start * 8 + GIME_BORDER_DELAY_PIXEL_CLOCKS * 2, (start + length) * 8);
 }
 
 
@@ -1636,8 +1638,28 @@ uint8_t gime_device::active_interrupt_sources() const
 
 TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
 {
+	const uint8_t irq = m_irq;
+	const uint8_t firq = m_firq;
 	set_interrupt_value(INTERRUPT_HBORD, true);
 	set_interrupt_value(INTERRUPT_HBORD, false);
+	m_new_irq = m_irq & ~irq;
+	m_new_firq = m_firq & ~firq;
+}
+
+
+
+//-------------------------------------------------
+//  unseen_interrupts - HBORD starts just after a
+//  CPU cycle ends.  The CPU still takes the
+//  interrupt in the cycle that begins there, but
+//  a read in the cycle that ends there is too soon
+//  to see the flag, and leaves it pending.
+//-------------------------------------------------
+
+uint8_t gime_device::unseen_interrupts(uint8_t new_interrupts) const
+{
+	const int since = clocks_since_scanline_start() - horizontal_active_area().second;
+	return (since >= 0 && since < GIME_BORDER_DELAY_PIXEL_CLOCKS * 2) ? new_interrupts : 0;
 }
 
 
@@ -1719,7 +1741,7 @@ attotime gime_device::field_sync_delay()
 
 attotime gime_device::horizontal_sync_off_time()
 {
-	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_HSYNC_PIA_DELAY_PIXEL_CLOCKS) * 2);
+	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_BORDER_DELAY_PIXEL_CLOCKS) * 2);
 }
 
 

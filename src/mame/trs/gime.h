@@ -189,6 +189,8 @@ protected:
 	uint8_t                     m_interrupt_value;
 	uint8_t                     m_irq;
 	uint8_t                     m_firq;
+	uint8_t                     m_new_irq = 0;      // flags set by the last HBORD
+	uint8_t                     m_new_firq = 0;
 	bool                        m_timer_stopped;    // stopped at zero, output held active
 	bool                        m_timer_pending;    // next tick loads the counter
 	bool                        m_is_blinking;
@@ -260,6 +262,7 @@ protected:
 	void change_gime_irq(uint8_t data);
 	void change_gime_firq(uint8_t data);
 	uint8_t active_interrupt_sources() const;
+	uint8_t unseen_interrupts(uint8_t new_interrupts) const;
 
 	ATTR_FORCE_INLINE void set_interrupt_value(uint8_t interrupt, bool value)
 	{
