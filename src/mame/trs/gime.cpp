@@ -1761,7 +1761,7 @@ uint32_t gime_device::native_row_pitch() const
 	const uint8_t ff99 = m_gime_registers[0x09];
 	const uint32_t scale = (ff99 & 0x04) ? 5 : 4;
 	if (m_gime_registers[0x08] & 0x80)
-		return (4 << ((ff99 >> 3) & 0x03)) * scale;
+		return ((ff99 & 0x1c) == 0x04) ? 16 : (4 << ((ff99 >> 3) & 0x03)) * scale;
 	return ((ff99 & 0x10) ? 16 : 8) * scale * ((ff99 & 0x01) ? 2 : 1);
 }
 
@@ -2005,6 +2005,10 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 				default:
 					fatalerror("Should not get here\n");
 			}
+
+			// Luc Dion found that 20 byte rows start only 16 bytes apart
+			if ((ff99 & 0x1c) == 0x04)
+				pitch = 16;
 		}
 		else
 		{
