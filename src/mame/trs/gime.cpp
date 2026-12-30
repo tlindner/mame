@@ -230,6 +230,7 @@ void gime_device::device_start()
 	m_gime_clock_timer = timer_alloc(FUNC(gime_device::timer_elapsed), this);
 	m_vertical_border_timer = timer_alloc(FUNC(gime_device::vertical_border_interrupt), this);
 	m_horizontal_border_timer = timer_alloc(FUNC(gime_device::horizontal_border_interrupt), this);
+	m_cpu_clock_timer = timer_alloc(FUNC(gime_device::cpu_clock_changed), this);
 
 	// setup banks
 	assert(std::size(m_read_banks) == std::size(m_write_banks));
@@ -1206,8 +1207,11 @@ inline void gime_device::write_sam_register(offs_t offset)
 	if (xorval & SAM_STATE_TY)
 		update_memory();
 
+	// Changing the clock in the middle of a time slice would also change the
+	// length of the cycles already run in it, putting the CPU out of step
+	// with the video timing, so end the slice first.
 	if (xorval & (SAM_STATE_R1|SAM_STATE_R0))
-		update_cpu_clock();
+		m_cpu_clock_timer->adjust(attotime::zero);
 
 	if (xorval & (SAM_STATE_F6|SAM_STATE_F5|SAM_STATE_F4|SAM_STATE_F3|SAM_STATE_F2|SAM_STATE_F1|SAM_STATE_F0))
 	{
@@ -1251,6 +1255,17 @@ inline void gime_device::write_sam_register(offs_t offset)
 			(m_sam_state & (SAM_STATE_R0|SAM_STATE_R1)) >> 11);
 	}
 }
+
+
+//-------------------------------------------------
+//  cpu_clock_changed
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::cpu_clock_changed)
+{
+	update_cpu_clock();
+}
+
 
 
 //-------------------------------------------------

@@ -185,6 +185,7 @@ protected:
 	emu_timer *                 m_gime_clock_timer;
 	emu_timer *                 m_vertical_border_timer;
 	emu_timer *                 m_horizontal_border_timer;
+	emu_timer *                 m_cpu_clock_timer;
 	required_device<cococart_slot_device> m_cart_device;
 	memory_bank *               m_read_banks[9];
 	memory_bank *               m_write_banks[9];
@@ -243,6 +244,7 @@ protected:
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
 	TIMER_CALLBACK_MEMBER(horizontal_border_interrupt);
 	TIMER_CALLBACK_MEMBER(vertical_border_interrupt);
+	TIMER_CALLBACK_MEMBER(cpu_clock_changed);
 
 	// video
 	bool update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect, const pixel_t *palette);
