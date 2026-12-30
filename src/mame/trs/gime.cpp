@@ -113,8 +113,8 @@
 
     https://github.com/Frozenbeefpie/gime-twins
         GIME Twins, a model of both chips (MIT License).  Used for the row
-        address and row counter of the 1986 GIME, and for the fetch and shift
-        timing behind mode changes within a scanline, and where the picture
+        address of both GIMEs and row counter of the 1986 GIME, and for the
+        fetch and shift timing behind mode changes within a scanline, and where the picture
         starts and ends.
 
     GIME Twins credits its equations read from the dies of both chips to
@@ -193,6 +193,18 @@ static constexpr int GIME_POSITIONS = 114 * 8;
 static constexpr int GIME_NARROW_VIDEO_POSITION = 239;
 static constexpr int GIME_PIXEL_POSITION = 135;     // for the fetched pixels
 static constexpr int GIME_BORDER_POSITION = 132;    // for the side borders
+
+// The 1987 GIME moves to the next row at the first of these.  The 1986 GIME can
+// from the second one, as HS falls, until the picture starts.  Wide dots delay
+// HS, see dot_delay.
+static constexpr int GIME_ROW_POSITION = 16 * 8 + 4;
+static constexpr int GIME_ROW_REQUEST_POSITION = 112 * 8 + 7;
+
+// The bytes per row set the rate of fetches between these positions, and they
+// run at the full rate in the rest of the scanline.  These match real 1986 and
+// 1987 GIMEs' captures of GIMEBRD, whose picture continues across the borders.
+static constexpr int GIME_FETCH_RATE_START = GIME_TYPE_1987 ? 140 : 134;
+static constexpr int GIME_FETCH_RATE_END = 109 * 8 + 4;
 
 // the GIME's count of scanlines at the first one of ours, as refreshes use it
 static constexpr int GIME_FIRST_SCANLINE = GIME_TYPE_1987 ? 16 : 17;
@@ -366,7 +378,14 @@ void gime_device::device_start()
 	save_item(NAME(m_scanlines_recorded));
 	save_item(NAME(m_previous_scanlines_recorded));
 	save_item(NAME(m_picture_open));
-	save_item(NAME(m_next_picture_open));
+	save_item(NAME(m_picture_tracker.m_open));
+	save_item(NAME(m_picture_tracker.m_starting));
+	save_item(NAME(m_picture_tracker.m_delay));
+	save_item(NAME(m_picture_tracker.m_starts));
+	save_item(NAME(m_position));
+	save_item(NAME(m_recorded_from_start));
+	save_item(NAME(m_row_step));
+	save_item(NAME(m_row_requests));
 	save_item(NAME(m_picture_start));
 	save_item(NAME(m_picture_end));
 	save_item(NAME(m_fetch_word));
@@ -512,6 +531,8 @@ void gime_device::device_reset()
 	m_scanline_pitch = 0;
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
+	m_row_step = true;
+	m_row_requests = 0;
 	m_horizontal_offset = 0;
 	m_horizontal_offset_latched = false;
 	m_horizontal_offset_taken = false;
@@ -1080,6 +1101,8 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 	uint8_t xorval = m_gime_registers[offset] ^ data;
 	if (offset == 0x0a && (xorval & 0x3f) && !m_legacy_video)
 		video_flush();
+	if ((offset == 0x08 || offset == 0x09 || offset == 0x0f) && xorval)
+		advance_picture(scanline_position((offset == 0x08) ? GIME_MODE_CHANGE_DELAY : GIME_RESOLUTION_CHANGE_DELAY));
 	if (((offset == 0x08 && (xorval & 0x87)) || (offset == 0x09 && (xorval & 0x1f))
 		|| (offset == 0x0f && xorval)) && !m_legacy_video)
 	{
@@ -1234,7 +1257,10 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				update_composite_palette();
 			}
 			if (xorval & 0x80)
+			{
+				change_row_requests(m_gime_registers[0x09]);
 				add_resolution_change(GIME_MODE_CHANGE_DELAY);
+			}
 
 			break;
 
@@ -1255,7 +1281,10 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			if (xorval & 0x60)
 				update_geometry();
 			if (xorval & 0x1f)
+			{
+				change_row_requests(data ^ xorval);
 				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
+			}
 			if (xorval & 0x04)
 				change_horizontal_border(!(data & 0x04));
 			break;
@@ -1303,20 +1332,12 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//  be a six byte offset).  Also note that scanlines wrap at 256 byte boundaries
 			//  without regard to bit 7.
 			//
-			//  On the 1986 GIME, each bit of the row address is clocked when its
-			//  request to change goes away, normally at the end of a row.  Luc Dion's
-			//  model of the chip shows that clearing bit 7 within a row also removes
-			//  the request, and so moves the address on by 256 bytes.  The status
-			//  panel of Cloud Kingdoms depends on this.
-			if (!GIME_TYPE_1987 && !m_legacy_video && (xorval & 0x80) && !(data & 0x80) && m_scanline_pitch != 0)
+			//  On the 1986 GIME, changing bit 7 within a row can also move the row
+			//  address on.  The status panel of Cloud Kingdoms depends on this.
+			if (xorval & 0x80)
 			{
-				// the first line of a row holds off requests until HS falls
-				const int hs_fall = (228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2;
-				if (m_line_in_row != 0 || m_row_advance_pending || clocks_since_scanline_start() >= hs_fall)
-				{
-					m_video_position += 256;
-					m_scanline_pitch = native_row_pitch();
-				}
+				change_row_requests(m_gime_registers[0x09]);
+				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
 			}
 			break;
 	}
@@ -1633,6 +1654,8 @@ void gime_device::new_frame()
 	m_scanline_pitch = 0;
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
+	m_row_step = true;
+	m_row_requests = 0;
 	m_horizontal_offset_latched = false;
 	m_horizontal_offset_taken = false;
 
@@ -1669,11 +1692,18 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 	if (param)
 	{
 		m_row_advance_pending = (m_scanline_pitch != 0);
+		if (m_row_advance_pending && !m_legacy_video)
+			m_line_in_row = (m_line_in_row + 1) & 0x0f;
 		m_horizontal_offset_latched = false;
 		m_horizontal_offset_taken = false;
 		m_palette_access_count = 0;
 		m_resolution_change_count = 0;
-		m_picture_open = m_next_picture_open;
+		m_picture_open = m_picture_tracker.m_open;
+		m_picture_tracker = picture_tracker(m_picture_open);
+		m_picture_start = m_picture_open ? 0 : SCREEN_WIDTH;
+		m_picture_end = SCREEN_WIDTH;
+		m_previous_scanline_position = m_scanline_position;
+		m_position = GIME_FIRST_POSITION;
 		m_scanline_ff98 = m_gime_registers[0x08];
 		m_scanline_ff99 = m_gime_registers[0x09];
 	}
@@ -1769,41 +1799,75 @@ bool gime_device::picture_tracker::step(int position, bool wide)
 
 int gime_device::end_scanline()
 {
-	const bool wide = !m_legacy_video && (m_scanline_ff99 & 0x04);
-	int count = 1;
-
-	m_picture_start = wide ? WIDE_BORDER : NARROW_BORDER;
-	m_picture_end = SCREEN_WIDTH - m_picture_start;
-	m_next_picture_open = false;
-
-	bool width_changed = false;
-	for (int i = 0; i < m_resolution_change_count; i++)
-		width_changed = width_changed || ((m_resolution_changes[i].m_ff99_value ^ m_scanline_ff99) & 0x04);
-
-	if (!m_legacy_video && (m_picture_open || width_changed))
+	if (m_legacy_video)
 	{
-		m_picture_start = m_picture_open ? 0 : SCREEN_WIDTH;
-		m_picture_end = SCREEN_WIDTH;
-
-		picture_tracker tracker(m_picture_open);
-		uint8_t ff99 = m_scanline_ff99;
-		for (int position = GIME_FIRST_POSITION, change = 0; position < GIME_FIRST_POSITION + GIME_POSITIONS; position++)
-		{
-			while (change < m_resolution_change_count && m_resolution_changes[change].m_position <= position)
-				ff99 = m_resolution_changes[change++].m_ff99_value;
-
-			const bool was_open = tracker.m_open;
-			tracker.step(position, ff99 & 0x04);
-			if (tracker.m_open != was_open)
-				(was_open ? m_picture_end : m_picture_start) = std::clamp(position - GIME_BORDER_POSITION, 0, int(SCREEN_WIDTH));
-		}
-		m_next_picture_open = tracker.m_open;
-
-		// this scanline was counted as if it had one start, unless it was open
-		if (!GIME_TYPE_1987)
-			count = (m_next_picture_open ? 0 : 1) + tracker.m_starts - (m_picture_open ? 0 : 1);
+		m_picture_tracker = picture_tracker();
+		return 1;
 	}
-	return count;
+
+	// this scanline was counted as if it had one start, unless it was open
+	advance_picture(GIME_FIRST_POSITION + GIME_POSITIONS);
+	return GIME_TYPE_1987 ? 1 : ((m_picture_tracker.m_open ? 0 : 1) + m_picture_tracker.m_starts - (m_picture_open ? 0 : 1));
+}
+
+
+
+//-------------------------------------------------
+//  scanline_position - where we are in the GIME's
+//  count of the scanline
+//-------------------------------------------------
+
+int gime_device::scanline_position(int delay) const
+{
+	return clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_NARROW_VIDEO_POSITION + delay;
+}
+
+
+
+//-------------------------------------------------
+//  advance_picture - follow the starts and ends of
+//  the picture, and the row address, up to a
+//  position in the scanline
+//-------------------------------------------------
+
+void gime_device::advance_picture(int position)
+{
+	if (m_legacy_video)
+		return;
+
+	const bool wide = m_gime_registers[0x09] & 0x04;
+	position = std::min(position, GIME_FIRST_POSITION + GIME_POSITIONS);
+	if (position <= m_position)
+		return;
+
+	for ( ; m_position < position; m_position++)
+	{
+		// nothing happens in the other cycles
+		const int cycle = m_position / 8;
+		if (!((cycle >= 16 && cycle <= 21) || (cycle >= 27 && cycle <= 29) || (cycle >= 51 && cycle <= 53)
+			|| (cycle >= 59 && cycle <= 61) || cycle == 93 || cycle == 101 || (cycle >= 112 && cycle <= 114)))
+		{
+			m_position |= 7;
+			continue;
+		}
+
+		const bool was_open = m_picture_tracker.m_open;
+		const int starts = m_picture_tracker.m_starts;
+		m_picture_tracker.step(m_position, wide);
+		if (m_picture_tracker.m_open != was_open)
+			(was_open ? m_picture_end : m_picture_start) = std::clamp(m_position - GIME_BORDER_POSITION, 0, int(SCREEN_WIDTH));
+		if (m_picture_tracker.m_open && !was_open)
+			m_scanline_position = m_video_position;
+
+		if (GIME_TYPE_1987 ? (m_position == GIME_ROW_POSITION) : (m_picture_tracker.m_starts != starts))
+			start_row();
+		if (!GIME_TYPE_1987 && m_position == GIME_ROW_REQUEST_POSITION + dot_delay(m_gime_registers[0x08], m_gime_registers[0x09]))
+		{
+			m_row_step = false;
+			settle_row_address(row_requests(m_gime_registers[0x09]));
+		}
+	}
+	m_position = position;
 }
 
 
@@ -1940,6 +2004,8 @@ void gime_device::field_sync_changed(bool line)
 TIMER_CALLBACK_MEMBER(gime_device::take_start_address)
 {
 	m_video_position = get_video_base();
+	m_scanline_pitch = 0;
+	m_row_advance_pending = false;
 }
 
 
@@ -1951,6 +2017,9 @@ TIMER_CALLBACK_MEMBER(gime_device::take_start_address)
 void gime_device::enter_bottom_border()
 {
 	m_vertical_border_timer->adjust(field_sync_delay(), 1);
+
+	// the row address stays put until the next picture
+	m_scanline_pitch = 0;
 }
 
 
@@ -2132,13 +2201,170 @@ inline uint16_t gime_device::get_lines_per_row()
 //  video mode, without the virtual screen
 //-------------------------------------------------
 
-uint32_t gime_device::native_row_pitch() const
+uint32_t gime_device::native_row_pitch(uint8_t ff99) const
 {
-	const uint8_t ff99 = m_gime_registers[0x09];
 	const uint32_t scale = (ff99 & 0x04) ? 5 : 4;
 	if (m_gime_registers[0x08] & 0x80)
 		return ((ff99 & 0x1c) == 0x04) ? 16 : (4 << ((ff99 >> 3) & 0x03)) * scale;
 	return ((ff99 & 0x10) ? 16 : 8) * scale * ((ff99 & 0x01) ? 2 : 1);
+}
+
+
+
+//-------------------------------------------------
+//  dot_delay - wider dots come out later, and so
+//  does HS.  This is in screen pixels, from when it
+//  happens with dots of two pixels.
+//-------------------------------------------------
+
+int gime_device::dot_delay(uint8_t ff98, uint8_t ff99)
+{
+	int dot_shift;
+	if (ff98 & 0x80)
+	{
+		const int row_size = BIT(ff99, 3, 2), depth = BIT(ff99, 0, 2);
+		dot_shift = (row_size == 3 && depth == 0) ? 0 : std::min(2 - row_size + depth, 3);
+	}
+	else
+		dot_shift = 1 - BIT(ff99, 4);
+	return (2 << dot_shift) - 4;
+}
+
+
+
+//-------------------------------------------------
+//  row_requests - which bits of the row address
+//  change to get to the next row
+//
+//  Each GIME adds one kind of row wrongly, at the
+//  addresses where it would carry into bit 8.  This
+//  and the functions below follow Luc Dion's GIME
+//  Twins and the gime-die project (see CREDITS).
+//-------------------------------------------------
+
+uint32_t gime_device::row_requests(uint8_t ff99) const
+{
+	if (m_gime_registers[0x0f] & 0x80)
+		return 0x100;
+
+	const uint32_t pitch = native_row_pitch(ff99);
+	uint32_t requests = (m_video_position ^ (m_video_position + pitch)) & 0x1f8;
+	if (pitch == (GIME_TYPE_1987 ? 32 : 40) && (m_video_position & 0xf8) == 0xd8)
+		requests ^= 0x100;
+	return requests;
+}
+
+
+
+//-------------------------------------------------
+//  toggle_row_address - bits 9 and up count when
+//  bit 8 falls
+//-------------------------------------------------
+
+void gime_device::toggle_row_address(uint32_t bits)
+{
+	const bool carry = m_video_position & bits & 0x100;
+	m_video_position = ((m_video_position ^ bits) + (carry ? 0x200 : 0)) & 0x7ffff;
+}
+
+
+
+//-------------------------------------------------
+//  settle_row_address - on the 1986 GIME, a bit of
+//  the row address changes when its request goes
+//  away.  That is normally all of them as the
+//  picture starts, but changing the row length can
+//  take one away early.  The address that results
+//  can then change the requests again.
+//-------------------------------------------------
+
+void gime_device::settle_row_address(uint32_t requests)
+{
+	const uint32_t bits = m_row_requests & ~requests;
+	m_row_requests = requests;
+	toggle_row_address(bits);
+}
+
+
+
+//-------------------------------------------------
+//  change_row_requests - a write has changed the
+//  length of the rows
+//-------------------------------------------------
+
+void gime_device::change_row_requests(uint8_t old_ff99)
+{
+	if (GIME_TYPE_1987 || m_legacy_video || m_row_step)
+		return;
+
+	const auto settle = [this] (uint8_t ff99)
+	{
+		for (int i = 0; i < 9; i++)
+		{
+			const uint32_t requests = row_requests(ff99);
+			const bool done = !(m_row_requests & ~requests);
+			settle_row_address(requests);
+			if (done)
+				break;
+		}
+	};
+
+	// Bit 2 of $FF99 acts before bits 3 and 4.  Going from 80 to 40 bytes
+	// passes through the shortest rows, and then through none.
+	const uint8_t new_ff99 = m_gime_registers[0x09];
+	settle((old_ff99 & ~0x04) | (new_ff99 & 0x04));
+	if ((old_ff99 & 0x18) == 0x10 && (new_ff99 & 0x18) == 0x08)
+	{
+		settle(new_ff99 & ~0x18);
+		settle_row_address(0);
+	}
+	settle(new_ff99);
+}
+
+
+
+//-------------------------------------------------
+//  at_end_of_row - the GIME ends a row when the
+//  four bit line counter has all bits of the
+//  height set, using the height in effect at the
+//  start of the line.  When the height gets
+//  smaller within a row, the counter can miss the
+//  end and run on, as ROWTEST shows on a real 1986
+//  GIME.  Height code 0 has no bits to match, so
+//  it always ends the row.
+//-------------------------------------------------
+
+bool gime_device::at_end_of_row()
+{
+	const uint16_t lines_per_row = get_lines_per_row();
+	return (m_gime_registers[0x08] & 0x07) == 0x00 || (m_line_in_row & lines_per_row) == lines_per_row;
+}
+
+
+
+//-------------------------------------------------
+//  start_row - move to the next row if this one has
+//  ended.  The first scanline of the picture shows
+//  the first row, whatever the line counter is.
+//-------------------------------------------------
+
+void gime_device::start_row()
+{
+	const bool end_of_row = at_end_of_row();
+	if (GIME_TYPE_1987)
+	{
+		if (m_row_advance_pending && end_of_row)
+			toggle_row_address(row_requests(m_gime_registers[0x09]));
+	}
+	else
+	{
+		if (!m_row_advance_pending)
+			m_row_requests = 0;
+		m_row_step = end_of_row;
+		settle_row_address(end_of_row ? 0 : row_requests(m_gime_registers[0x09]));
+	}
+	if (m_row_advance_pending && end_of_row)
+		m_line_in_row = 0;
 }
 
 
@@ -2261,6 +2487,7 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	m_scanlines_recorded = std::max<uint16_t>(m_scanlines_recorded, physical_scanline + 1);
 	if (end_clock >= 228)
 		record_palette(physical_scanline);
+	advance_picture(GIME_FIRST_POSITION + end_clock * 4);
 
 	// Native fetch and decode formats are stored per scanline.  Keep later
 	// partial captures in that same format rather than reinterpreting bytes
@@ -2298,29 +2525,12 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	}
 
 	// Advance once per scanline when the row height expires.
-	// Infinite-height mode suppresses advancement.
-	if (m_row_advance_pending)
+	// Infinite-height mode suppresses advancement.  Native modes do this in
+	// start_row.
+	if (m_legacy_video && m_row_advance_pending)
 	{
-		const uint16_t lines_per_row = get_lines_per_row();
 		m_line_in_row = (m_line_in_row + 1) & 0x0f;
-
-		// In native modes, the GIME ends a row when the four bit line counter
-		// has all bits of the height set, using the height in effect at the
-		// start of the line.  When the height gets smaller within a row, the
-		// counter can miss the end and run on, as ROWTEST shows on a real 1986
-		// GIME.  Height code 0 has no bits to match, so it always ends the row.
-		// Without a start of the picture, the 1986 GIME stays on the same row.
-		bool end_of_row;
-		if (!GIME_TYPE_1987 && m_picture_open)
-			end_of_row = false;
-		else if (m_legacy_video)
-			end_of_row = m_line_in_row >= std::min(m_scanline_lines_per_row, lines_per_row);
-		else if ((m_gime_registers[0x08] & 0x07) == 0x00)
-			end_of_row = true;
-		else
-			end_of_row = (m_line_in_row & lines_per_row) == lines_per_row;
-
-		if (end_of_row)
+		if (m_line_in_row >= std::min(m_scanline_lines_per_row, get_lines_per_row()))
 		{
 			m_line_in_row = 0;
 			m_video_position += m_scanline_pitch;
@@ -2329,8 +2539,9 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	}
 	if (first_capture)
 	{
-		m_previous_scanline_position = m_scanline_position;
-		m_scanline_position = m_video_position;
+		if (m_picture_open)
+			m_scanline_position = m_video_position;
+		m_recorded_from_start = start_clock <= active_clock;
 	}
 
 	/* update the border first */
@@ -2460,9 +2671,10 @@ void gime_device::add_resolution_change(int delay)
 		return;
 
 	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
-	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_NARROW_VIDEO_POSITION + delay;
+	change.m_position = scanline_position(delay);
 	change.m_ff98_value = m_gime_registers[0x08];
 	change.m_ff99_value = m_gime_registers[0x09];
+	change.m_video_position = m_video_position;
 }
 
 
@@ -2491,7 +2703,7 @@ bool gime_device::picture_changed(uint16_t physical_scanline) const
 
 	// the bytes already recorded are for this width
 	const int border = (m_scanlines[physical_scanline].m_ff99_value & 0x04) ? WIDE_BORDER : NARROW_BORDER;
-	return changed || m_picture_open || m_picture_start != border || m_picture_end != SCREEN_WIDTH - border;
+	return changed || m_picture_open || !m_recorded_from_start || m_picture_start != border || m_picture_end != SCREEN_WIDTH - border;
 }
 
 
@@ -2531,11 +2743,12 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 
 	// use the graphics bytes already recorded where there are some
 	const bool wide = scanline.m_ff99_value & 0x04;
-	const bool normal_start = m_picture_start == (wide ? WIDE_BORDER : NARROW_BORDER);
+	const bool normal_start = m_recorded_from_start && m_picture_start == (wide ? WIDE_BORDER : NARROW_BORDER);
 	const int recorded_bytes = (normal_start && (scanline.m_ff98_value & 0x80)) ? (4 << BIT(scanline.m_ff99_value, 3, 2)) * (wide ? 5 : 4) : 0;
+	uint32_t row_position = m_scanline_position;
 	const auto fetch = [&] (int offset) -> uint8_t
 	{
-		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((m_scanline_position + ((base_offset + offset) & 0xff)) | bank_512k);
+		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((row_position + ((base_offset + offset) & 0xff)) | bank_512k);
 	};
 
 	bool graphics = false, attributes = false;
@@ -2563,6 +2776,11 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 		}
 	};
 	set_resolution(m_scanline_ff98, m_scanline_ff99);
+
+	// The screen follows HS, so only a difference between the dots of the picture
+	// and those before it shows
+	const int hsync_delay = dot_delay(m_scanline_ff98, m_scanline_ff99);
+	int start_delay = hsync_delay, end_delay = hsync_delay;
 
 	// a byte loads into the shifter with its first dot in the lowest bits, so
 	// after a color depth change, what is left of it comes out in another order
@@ -2597,7 +2815,7 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 	{
 		// outside the picture and side borders, this runs at its full rate
 		bool new_advance;
-		switch (is_fetching(cell * 8 + phase) ? size : 3)
+		switch ((cell * 8 + phase >= GIME_FETCH_RATE_START && cell * 8 + phase < GIME_FETCH_RATE_END) ? size : 3)
 		{
 			case 0:     new_advance = BIT(cell, 2);     break;
 			case 1:     new_advance = !BIT(cell, 1);    break;
@@ -2609,8 +2827,6 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 		advance = new_advance;
 	};
 
-	bool rate_changed = false;
-	int end_dot_shift = dot_shift;
 	int change = 0;
 	picture_tracker tracker(m_picture_open);
 	for (int position = GIME_FIRST_POSITION; position < GIME_FIRST_POSITION + GIME_POSITIONS; position++)
@@ -2627,18 +2843,19 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 			const resolution_change &next = m_resolution_changes[change++];
 			const bool was_graphics = graphics;
 			const uint8_t old_ff99 = current_ff99;
+			if (next.m_position >= GIME_PIXEL_POSITION + m_picture_start)
+				row_position = next.m_video_position;
 			set_resolution(next.m_ff98_value, next.m_ff99_value);
 			if (!was_graphics && !graphics && ((old_ff99 ^ current_ff99) & 0x11) == 0x11 && BIT(old_ff99, 4) != BIT(old_ff99, 0))
 			{
 				clock_word(0, cell, phase);
 				clock_word(1, cell, phase);
 			}
-			const int x = position - GIME_PIXEL_POSITION;
-			if (x >= m_picture_start && x < m_picture_end && (was_graphics != graphics || ((old_ff99 ^ current_ff99) & 0x1b)))
-				rate_changed = true;
 		}
+		if (position - GIME_PIXEL_POSITION == m_picture_start)
+			start_delay = (2 << dot_shift) - 4;
 		if (position - GIME_PIXEL_POSITION == m_picture_end - 1)
-			end_dot_shift = dot_shift;
+			end_delay = (2 << dot_shift) - 4;
 
 		// text with attributes takes the second byte in the cell after the first
 		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
@@ -2706,17 +2923,15 @@ void gime_device::record_changed_picture(uint16_t physical_scanline)
 			}
 		}
 
-		const int x = position - GIME_PIXEL_POSITION;
+		const int x = position - GIME_PIXEL_POSITION - hsync_delay;
 		if (x >= 0 && x < SCREEN_WIDTH)
 			update_value(&scanline.m_pixels[x], color);
 	}
 	m_fetch_word = word;
 
-	// after a change within the picture, its end is as late as its last dots
-	int picture_end = m_picture_end;
-	if (rate_changed && picture_end < SCREEN_WIDTH)
-		picture_end = std::min(picture_end + (2 << end_dot_shift) - 4, int(SCREEN_WIDTH));
-	update_value(&scanline.m_picture_start, m_picture_start);
+	const int picture_start = m_picture_open ? 0 : std::clamp(m_picture_start + start_delay - hsync_delay, 0, int(SCREEN_WIDTH));
+	const int picture_end = (m_picture_end == SCREEN_WIDTH) ? m_picture_end : std::clamp(m_picture_end + end_delay - hsync_delay, 0, int(SCREEN_WIDTH));
+	update_value(&scanline.m_picture_start, int16_t(picture_start));
 	update_value(&scanline.m_picture_end, int16_t(picture_end));
 	update_value(&scanline.m_resolution_changed, uint8_t(1));
 }

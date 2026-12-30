@@ -116,6 +116,7 @@ protected:
 		int16_t m_position;     // in the GIME's count of the scanline, see picture_tracker
 		uint8_t m_ff98_value;
 		uint8_t m_ff99_value;
+		uint32_t m_video_position;
 	};
 
 	// there can be one for each fast CPU cycle in a scanline
@@ -124,7 +125,7 @@ protected:
 	// follows where the picture starts and ends in a scanline
 	struct picture_tracker
 	{
-		picture_tracker(bool open) : m_open(open) { }
+		picture_tracker(bool open = false) : m_open(open) { }
 		bool step(int position, bool wide);
 
 		bool m_open;                // showing the picture, not the side borders
@@ -218,6 +219,8 @@ protected:
 	bool                        m_horizontal_offset_latched = false;
 	bool                        m_horizontal_offset_taken = false;
 	uint8_t                     m_line_in_row;
+	bool                        m_row_step = false;         // 1986 GIME only
+	uint32_t                    m_row_requests = 0;
 	scanline_record             m_scanlines[25+25+192+26+25+1]; // the last is for lines too low to show
 	uint16_t                    m_scanlines_recorded = 0;
 	uint16_t                    m_previous_scanlines_recorded = 0;
@@ -230,7 +233,9 @@ protected:
 
 	// the picture across the side borders
 	bool                        m_picture_open = false;     // at the start of this scanline
-	bool                        m_next_picture_open = false;
+	bool                        m_recorded_from_start = false;
+	picture_tracker             m_picture_tracker;
+	int16_t                     m_position = 0;             // how far into this scanline it is
 	int16_t                     m_picture_start = 0;        // in screen pixels, for this scanline
 	int16_t                     m_picture_end = 0;
 	uint8_t                     m_fetch_word = 0;
@@ -331,7 +336,16 @@ protected:
 	pixel_t get_rgb_color(int color);
 	offs_t get_video_base();
 	uint16_t get_lines_per_row();
-	uint32_t native_row_pitch() const;
+	uint32_t native_row_pitch(uint8_t ff99) const;
+	static int dot_delay(uint8_t ff98, uint8_t ff99);
+	uint32_t row_requests(uint8_t ff99) const;
+	void toggle_row_address(uint32_t bits);
+	void settle_row_address(uint32_t requests);
+	void change_row_requests(uint8_t old_ff99);
+	void start_row();
+	bool at_end_of_row();
+	int scanline_position(int delay) const;
+	void advance_picture(int position);
 	uint32_t get_data_mc6847(uint32_t video_position, uint8_t *data, uint8_t *mode);
 	uint32_t get_data_without_attributes(uint32_t video_position, uint8_t *data, uint8_t *mode);
 	uint32_t get_data_with_attributes(uint32_t video_position, uint8_t *data, uint8_t *mode);
