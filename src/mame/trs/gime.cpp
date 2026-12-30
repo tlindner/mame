@@ -973,11 +973,12 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 	uint8_t xorval = m_gime_registers[offset] ^ data;
 	if (offset == 0x0a && (xorval & 0x3f) && !m_legacy_video)
 		video_flush();
-	if (((offset == 0x08 && (xorval & 0x80)) || (offset == 0x09 && (xorval & 0x1f))
+	if (((offset == 0x08 && (xorval & 0x87)) || (offset == 0x09 && (xorval & 0x1f))
 		|| (offset == 0x0f && xorval)) && !m_legacy_video)
 	{
-		// Flush before mode or offset changes. LPR-only writes must apply
-		// before the pending row advance is consumed.
+		// Flush before mode, row height or offset changes.  A write before the
+		// active area leaves the pending row advance alone, so the new height
+		// applies to it; a later write only affects the next line.
 		video_flush();
 	}
 	m_gime_registers[offset] = data;
@@ -1188,6 +1189,22 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//  Note that the FF9F offset is shifted by one bit (e.g. - $FF9F=$03 will
 			//  be a six byte offset).  Also note that scanlines wrap at 256 byte boundaries
 			//  without regard to bit 7.
+			//
+			//  On the 1986 GIME, each bit of the row address is clocked when its
+			//  request to change goes away, normally at the end of a row.  Luc Dion's
+			//  model of the chip shows that clearing bit 7 within a row also removes
+			//  the request, and so moves the address on by 256 bytes.  The status
+			//  panel of Cloud Kingdoms depends on this.
+			if (!GIME_TYPE_1987 && !m_legacy_video && (xorval & 0x80) && !(data & 0x80) && m_scanline_pitch != 0)
+			{
+				// the first line of a row holds off requests until HS falls
+				const int hs_fall = (228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2;
+				if (m_line_in_row != 0 || m_row_advance_pending || clocks_since_scanline_start() >= hs_fall)
+				{
+					m_video_position += 256;
+					m_scanline_pitch = native_row_pitch();
+				}
+			}
 			break;
 	}
 }
@@ -1731,6 +1748,22 @@ inline uint16_t gime_device::get_lines_per_row()
 
 
 //-------------------------------------------------
+//  native_row_pitch - bytes per row in the native
+//  video mode, without the virtual screen
+//-------------------------------------------------
+
+uint32_t gime_device::native_row_pitch() const
+{
+	const uint8_t ff99 = m_gime_registers[0x09];
+	const uint32_t scale = (ff99 & 0x04) ? 5 : 4;
+	if (m_gime_registers[0x08] & 0x80)
+		return (4 << ((ff99 >> 3) & 0x03)) * scale;
+	return ((ff99 & 0x10) ? 16 : 8) * scale * ((ff99 & 0x01) ? 2 : 1);
+}
+
+
+
+//-------------------------------------------------
 //  record_scanline_res
 //-------------------------------------------------
 
@@ -1869,12 +1902,27 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		m_horizontal_offset_latched = true;
 	}
 
-	// Advance once per scanline when either row height expires.
+	// Advance once per scanline when the row height expires.
 	// Infinite-height mode suppresses advancement.
 	if (m_row_advance_pending)
 	{
 		const uint16_t lines_per_row = get_lines_per_row();
-		if (++m_line_in_row >= std::min(m_scanline_lines_per_row, lines_per_row) && lines_per_row != 0xffff)
+		m_line_in_row = (m_line_in_row + 1) & 0x0f;
+
+		// In native modes, the GIME ends a row when the four bit line counter
+		// has all bits of the height set, using the height in effect at the
+		// start of the line.  When the height gets smaller within a row, the
+		// counter can miss the end and run on, as ROWTEST shows on a real 1986
+		// GIME.  Height code 0 has no bits to match, so it always ends the row.
+		bool end_of_row;
+		if (m_legacy_video)
+			end_of_row = m_line_in_row >= std::min(m_scanline_lines_per_row, lines_per_row);
+		else if ((m_gime_registers[0x08] & 0x07) == 0x00)
+			end_of_row = true;
+		else
+			end_of_row = (m_line_in_row & lines_per_row) == lines_per_row;
+
+		if (end_of_row)
 		{
 			m_line_in_row = 0;
 			m_video_position += m_scanline_pitch;
@@ -2206,7 +2254,7 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 		{
 			for (int k = 0; k < xscale; k++)
 			{
-				uint8_t font_byte = hires_font[data[i] & 0x7f][scanline->m_line_in_row];
+				uint8_t font_byte = scanline->m_line_in_row < 8 ? hires_font[data[i] & 0x7f][scanline->m_line_in_row] : 0;
 				bool bit = (scanline->m_line_in_row == underline_line) || ((font_byte >> (7 - j)) & 0x01);
 				pixels[(i * 8 + j) * xscale + k] = bit ? palette[fg] : palette[bg];
 			}

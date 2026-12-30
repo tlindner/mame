@@ -260,6 +260,7 @@ protected:
 	pixel_t get_rgb_color(int color);
 	offs_t get_video_base();
 	uint16_t get_lines_per_row();
+	uint32_t native_row_pitch() const;
 	uint32_t get_data_mc6847(uint32_t video_position, uint8_t *data, uint8_t *mode);
 	uint32_t get_data_without_attributes(uint32_t video_position, uint8_t *data, uint8_t *mode);
 	uint32_t get_data_with_attributes(uint32_t video_position, uint8_t *data, uint8_t *mode);
