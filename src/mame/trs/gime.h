@@ -189,6 +189,7 @@ protected:
 	emu_timer *                 m_start_address_timer;
 	emu_timer *                 m_horizontal_border_timer;
 	emu_timer *                 m_cpu_clock_timer;
+	uint64_t                    m_fast_start_cycle = 0;
 	required_device<cococart_slot_device> m_cart_device;
 	memory_bank *               m_read_banks[9];
 	memory_bank *               m_write_banks[9];

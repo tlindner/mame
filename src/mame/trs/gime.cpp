@@ -281,6 +281,7 @@ void gime_device::device_start()
 	save_item(NAME(m_scanline_lines_per_row));
 	save_item(NAME(m_row_advance_pending));
 	save_item(NAME(m_horizontal_offset));
+	save_item(NAME(m_fast_start_cycle));
 	save_item(NAME(m_horizontal_offset_latched));
 	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
@@ -1304,7 +1305,17 @@ inline void gime_device::write_sam_register(offs_t offset)
 	// length of the cycles already run in it, putting the CPU out of step
 	// with the video timing, so end the slice first.
 	if (xorval & SAM_STATE_R1)
+	{
+		// Slow cycles only start every other fast cycle, so slowing down
+		// after an odd number of fast cycles takes one more.  This matches
+		// real 1986 and 1987 GIMEs' captures of Luc Dion's GIMETORT.
+		if (m_sam_state & SAM_STATE_R1)
+			m_fast_start_cycle = m_cpu->total_cycles();
+		else if ((m_cpu->total_cycles() - m_fast_start_cycle) & 1)
+			m_cpu->adjust_icount(-1);
+
 		m_cpu_clock_timer->adjust(attotime::zero);
+	}
 
 	if (xorval & (SAM_STATE_F6|SAM_STATE_F5|SAM_STATE_F4|SAM_STATE_F3|SAM_STATE_F2|SAM_STATE_F1|SAM_STATE_F0))
 	{
