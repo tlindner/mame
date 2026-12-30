@@ -397,8 +397,8 @@ void coco3_state::coco3(machine_config &config)
 	m_maincpu->set_dasm_override(FUNC(coco_state::dasm_override));
 
 	// devices
-	INPUT_MERGER_ANY_HIGH(config, m_irqs).output_handler().set_inputline(m_maincpu, M6809_IRQ_LINE);
-	INPUT_MERGER_ANY_HIGH(config, m_firqs).output_handler().set_inputline(m_maincpu, M6809_FIRQ_LINE);
+	INPUT_MERGER_ANY_HIGH(config, m_irqs).output_handler().set(FUNC(coco3_state::cpu_irq_w<M6809_IRQ_LINE>));
+	INPUT_MERGER_ANY_HIGH(config, m_firqs).output_handler().set(FUNC(coco3_state::cpu_irq_w<M6809_FIRQ_LINE>));
 
 	// memory and video hardware
 	GIME_NTSC(config, m_gime, COCO3_NTSC_OSC, MAINCPU_TAG, RAM_TAG, m_cococart, MAINCPU_TAG);
@@ -410,6 +410,7 @@ void coco3_state::coco3(machine_config &config)
 	m_gime->floating_bus_rd_callback().set(FUNC(coco3_state::floating_bus_r));
 
 	PIA6821(config, m_pia_0);
+	m_pia_0->set_cpu_tag(m_maincpu);
 	m_pia_0->writepa_handler().set(FUNC(coco_state::pia0_pa_w));
 	m_pia_0->writepb_handler().set(FUNC(coco_state::pia0_pb_w));
 	m_pia_0->tspb_handler().set_constant(0xff);

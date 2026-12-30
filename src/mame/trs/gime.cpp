@@ -135,13 +135,21 @@
 #define GIME_TYPE_1987          0
 #define NO_ATTRIBUTE            0x80
 
-// Active-video offsets from HS rise, in VDG clocks.  The legacy offset
-// matches a real CoCo 3's capture of Dragon Fire's mid-line CSS changes at
-// the castle window edges; the native offset matches real 1986 and 1987
-// GIMEs' captures of Luc Dion's GIMETST1, whose title screen changes the
-// palette six times a line.
-static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 40;
-static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 42;
+// Active-video offset from HS rise, in VDG clocks.  In native video it matches
+// real 1986 and 1987 GIMEs' captures of Luc Dion's GIMETST1, whose title screen
+// changes the palette six times a line.  In legacy video it matches a real CoCo
+// 3's capture of Dragon Fire's mid-line CSS changes at the castle window edges.
+static constexpr int GIME_ACTIVE_VIDEO_CLOCK = 42;
+
+// HBORD is timed as if active video was this many VDG clocks after HS rise
+static constexpr int GIME_HBORD_ACTIVE_VIDEO_CLOCK = 40;
+
+// master clocks in a CPU cycle at the fast rate
+static constexpr int GIME_FAST_CYCLE_CLOCKS = 16;
+
+// Time to give the CPU to run for one fast cycle.  It only runs the cycles that
+// fit before a timer expires, so allow a little more in case of rounding.
+static constexpr int GIME_ONE_FAST_CYCLE_CLOCKS = GIME_FAST_CYCLE_CLOCKS + 4;
 
 // The GIME takes the horizontal offset register this many VDG clocks (three
 // fast CPU cycles) before active video.  This matches real 1986 and 1987
@@ -330,7 +338,6 @@ void gime_device::device_start()
 	save_item(NAME(m_scanline_lines_per_row));
 	save_item(NAME(m_row_advance_pending));
 	save_item(NAME(m_horizontal_offset));
-	save_item(NAME(m_fast_start_cycle));
 	save_item(NAME(m_horizontal_offset_latched));
 	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
@@ -481,7 +488,17 @@ void gime_device::device_reset()
 	m_ff22_value = 0;
 	m_ff23_value = 0;
 
-	sam6883_friend_device_interface::update_cpu_clock();
+	// the CPU starts at the slow rate, after a fast cycle if it has to wait
+	// for a slow one to start
+	if (slow_cycle_can_start())
+		update_cpu_clock();
+	else
+	{
+		m_sam_state |= SAM_STATE_R1;
+		update_cpu_clock();
+		m_sam_state &= ~SAM_STATE_R1;
+		m_cpu_clock_timer->adjust(clocks_to_attotime(GIME_ONE_FAST_CYCLE_CLOCKS));
+	}
 	update_memory();
 	reset_timer();
 }
@@ -662,21 +679,21 @@ void gime_device::reset_timer()
 			}
 			else
 			{
-				schedule_timer(1);
+				schedule_timer(1, true);
 			}
 		}
 	}
 	else if (!GIME_TYPE_1987 && m_timer_pending)
 	{
 		// the 1986 GIME still loads the counter on the next tick
-		schedule_timer(1);
+		schedule_timer(1, true);
 	}
 	else
 	{
 		m_timer_pending = false;
 		m_timer_stopped = false;
 		set_interrupt_value(INTERRUPT_TMR, false);
-		schedule_timer(value + 1);
+		schedule_timer(value + 1, true);
 	}
 
 	LOGTIMER("%s: reset_timer(): timer_type=%s value=%d\n", describe_context(), timer_type_string(), value);
@@ -689,7 +706,7 @@ void gime_device::reset_timer()
 //  the given timer tick after now
 //-------------------------------------------------
 
-void gime_device::schedule_timer(int ticks)
+void gime_device::schedule_timer(int ticks, bool count_now)
 {
 	if (timer_type() == GIME_TIMER_279NSEC)
 	{
@@ -702,9 +719,10 @@ void gime_device::schedule_timer(int ticks)
 		const int period = 228 * 8;
 		const int phase = period - GIME_HSYNC_LOW_PIXEL_CLOCKS * 2;
 
-		// the first tick is the next HS fall strictly after now
+		// the first tick is the next HS fall after now, or one right now if
+		// the CPU has just started the timer
 		int first = (phase - clocks_since_scanline_start()) % period;
-		if (first <= 0)
+		if (first < 0 || (first == 0 && !count_now))
 			first += period;
 
 		m_gime_clock_timer->adjust(clocks_to_attotime(first + (ticks - 1) * period));
@@ -1163,7 +1181,7 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			// This does not restart a running timer, but a stopped one
 			// loads the new value on the next tick
 			if (m_timer_stopped)
-				schedule_timer(1);
+				schedule_timer(1, true);
 			break;
 
 		case 0x08:
@@ -1327,7 +1345,7 @@ void gime_device::add_palette_access(uint8_t index, uint8_t previous, uint8_t co
 	// fast rate, GIMETORT gives its position.  At the slow rate only its
 	// length is known, so it is assumed to end as late after the cycle.
 	const int cycle = (m_sam_state & SAM_STATE_R1) ? 8 : 16;
-	const int active_clock = m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK;
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK;
 	const int position = clocks_since_scanline_start() / 2 - active_clock * 4 + NARROW_BORDER;
 
 	palette_access &access = m_palette_accesses[m_palette_access_count++];
@@ -1396,15 +1414,16 @@ inline void gime_device::write_sam_register(offs_t offset)
 	// with the video timing, so end the slice first.
 	if (xorval & SAM_STATE_R1)
 	{
-		// Slow cycles only start every other fast cycle, so slowing down
-		// after an odd number of fast cycles takes one more.  This matches
-		// real 1986 and 1987 GIMEs' captures of Luc Dion's GIMETORT.
-		if (m_sam_state & SAM_STATE_R1)
-			m_fast_start_cycle = m_cpu->total_cycles();
-		else if ((m_cpu->total_cycles() - m_fast_start_cycle) & 1)
-			m_cpu->adjust_icount(-1);
+		// The cycle that writes here already runs at the new rate, but has
+		// been counted at the old one.  A slow cycle takes one more fast
+		// cycle, and another if it had to wait to start.  A fast one takes
+		// one less, which cpu_clock_changed makes up.  This matches real
+		// 1986 and 1987 GIMEs' captures of Luc Dion's GIMETORT.
+		const bool speed_up = m_sam_state & SAM_STATE_R1;
+		if (!speed_up)
+			m_cpu->adjust_icount(slow_cycle_can_start() ? -2 : -1);
 
-		m_cpu_clock_timer->adjust(attotime::zero);
+		m_cpu_clock_timer->adjust(attotime::zero, speed_up ? 1 : 0);
 	}
 
 	if (xorval & (SAM_STATE_F6|SAM_STATE_F5|SAM_STATE_F4|SAM_STATE_F3|SAM_STATE_F2|SAM_STATE_F1|SAM_STATE_F0))
@@ -1457,7 +1476,14 @@ inline void gime_device::write_sam_register(offs_t offset)
 
 TIMER_CALLBACK_MEMBER(gime_device::cpu_clock_changed)
 {
-	update_cpu_clock();
+	if (param)
+	{
+		// make up a fast cycle, by running two in the time of one
+		m_cpu->owner()->set_unscaled_clock(clock() / sam6883_friend_device_interface::m_divider);
+		m_cpu_clock_timer->adjust(clocks_to_attotime(GIME_ONE_FAST_CYCLE_CLOCKS));
+	}
+	else
+		update_cpu_clock();
 }
 
 
@@ -1624,7 +1650,7 @@ std::pair<int, int> gime_device::horizontal_active_area() const
 	// area of the next line, on border lines too.  Unlike the picture, it
 	// does not move between legacy and native video.
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
-	const int start = GIME_LEGACY_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
+	const int start = GIME_HBORD_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int length = wide ? GIME_WIDE_ACTIVE_VIDEO_CLOCKS : GIME_ACTIVE_VIDEO_CLOCKS;
 	return std::make_pair(start * 8 + GIME_BORDER_DELAY_PIXEL_CLOCKS * 2, (start + length) * 8);
 }
@@ -1640,6 +1666,21 @@ int gime_device::clocks_since_scanline_start() const
 {
 	const attotime since = machine().time() - scanline_start_time();
 	return int(attotime_to_clocks(since + clocks_to_attotime(1) / 2));
+}
+
+
+
+//-------------------------------------------------
+//  slow_cycle_can_start - slow CPU cycles start
+//  on every second fast cycle, always the same
+//  ones in each scanline.  Luc Dion's GIMESCAN
+//  tells them apart, by when a read of the PIA
+//  loses field sync.
+//-------------------------------------------------
+
+bool gime_device::slow_cycle_can_start() const
+{
+	return (clocks_since_scanline_start() / GIME_FAST_CYCLE_CLOCKS) & 1;
 }
 
 
@@ -1818,7 +1859,7 @@ void gime_device::update_border(uint16_t physical_scanline, int32_t start_clock,
 		/* get the border value from $FF9A */
 		border = m_gime_registers[0x0a] & 0x3f;
 	}
-	const int active_clock = m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK;
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK;
 	const int left_pixel = NARROW_BORDER + (m_legacy_video ? 0 : GIME_COLOR_CHANGE_DELAY);
 	const int first_pixel = std::clamp((start_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
 	const int last_pixel = std::clamp((end_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
@@ -1944,7 +1985,7 @@ inline uint32_t gime_device::record_scanline_res(int scanline, int32_t start_clo
 
 	// Wide modes add sixteen VDG clocks at each side of the active area.
 	const bool wide = !m_legacy_video && (m_scanlines[scanline].m_ff99_value & 0x04);
-	const int active_clock = (m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK) - (wide ? 16 : 0);
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int active_clocks = wide ? 160 : 128;
 	const int first_column = std::clamp((start_clock - active_clock) * xres / active_clocks, 0, int(xres));
 	const int last_column = std::clamp((end_clock - active_clock) * xres / active_clocks, 0, int(xres));
@@ -2052,7 +2093,7 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	const uint8_t ff98 = m_horizontal_offset_latched ? m_scanlines[physical_scanline].m_ff98_value : m_gime_registers[0x08];
 	const uint8_t ff99 = m_horizontal_offset_latched ? m_scanlines[physical_scanline].m_ff99_value : m_gime_registers[0x09];
 	const bool wide = !m_legacy_video && (ff99 & 0x04);
-	const int active_clock = (m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK) - (wide ? 16 : 0);
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int active_end_clock = active_clock + (wide ? 160 : 128);
 	// A blanking-only flush must not replace the completed line's mode,
 	// height or pitch with the settings intended for the following line.
@@ -2236,7 +2277,7 @@ void gime_device::add_resolution_change()
 		return;
 
 	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
-	change.m_position = clocks_since_scanline_start() / 2 - GIME_NATIVE_ACTIVE_VIDEO_CLOCK * 4 + GIME_RESOLUTION_CHANGE_DELAY;
+	change.m_position = clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_RESOLUTION_CHANGE_DELAY;
 	change.m_ff98_value = m_gime_registers[0x08];
 	change.m_ff99_value = m_gime_registers[0x09];
 }

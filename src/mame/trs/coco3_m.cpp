@@ -63,6 +63,8 @@
 #include "emu.h"
 #include "coco3.h"
 
+#include "cpu/m6809/m6809.h"
+
 //-------------------------------------------------
 //  machine_start
 //-------------------------------------------------
@@ -80,6 +82,50 @@ void coco3_state::machine_start()
 	// left joystick
 	m_joy_handlers[1] = std::make_unique<coco_joy_standard>(*this, 2, ioport(JOYSTICK_BUTTONS_TAG));
 
+	for (int i = 0; i < std::size(m_late_irq_timer); i++)
+		m_late_irq_timer[i] = timer_alloc(FUNC(coco3_state::late_irq), this);
+	save_item(NAME(m_cpu_irq_state));
+}
+
+
+//-------------------------------------------------
+//  cpu_irq_w - drive an interrupt input of the
+//  CPU.  The CPU samples them before a cycle ends,
+//  so one that comes in the second half of a slow
+//  cycle waits for the next.  Craig Allsop's CT3
+//  shows this with the timer on a 1986 GIME and HS
+//  on a 1987 one.  At the fast rate, Luc Dion's
+//  GIMETORT and GIMETST1 show no such wait.
+//-------------------------------------------------
+
+template <unsigned Line>
+void coco3_state::cpu_irq_w(int state)
+{
+	static_assert(Line < std::size(decltype(m_cpu_irq_state){}));
+
+	m_cpu_irq_state[Line] = state;
+	if (state && !m_maincpu->executing())
+	{
+		// the CPU has stopped at the start of the cycle in progress
+		const attotime cycle = m_maincpu->cycles_to_attotime(1);
+		const attotime left = m_maincpu->local_time() + cycle - machine().time();
+		const bool slow = m_gime->attotime_to_clocks(cycle) > 24;
+		if (slow && left > attotime::zero && left < (cycle / 2))
+		{
+			m_late_irq_timer[Line]->adjust(left + m_gime->clocks_to_attotime(1), Line);
+			return;
+		}
+	}
+	m_late_irq_timer[Line]->adjust(attotime::never);
+	m_maincpu->set_input_line(Line, state ? ASSERT_LINE : CLEAR_LINE);
+}
+
+template void coco3_state::cpu_irq_w<M6809_IRQ_LINE>(int state);
+template void coco3_state::cpu_irq_w<M6809_FIRQ_LINE>(int state);
+
+TIMER_CALLBACK_MEMBER(coco3_state::late_irq)
+{
+	m_maincpu->set_input_line(param, m_cpu_irq_state[param] ? ASSERT_LINE : CLEAR_LINE);
 }
 
 

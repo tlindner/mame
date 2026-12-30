@@ -227,7 +227,6 @@ protected:
 	emu_timer *                 m_start_address_timer;
 	emu_timer *                 m_horizontal_border_timer;
 	emu_timer *                 m_cpu_clock_timer;
-	uint64_t                    m_fast_start_cycle = 0;
 	required_device<cococart_slot_device> m_cart_device;
 	memory_bank *               m_read_banks[9];
 	memory_bank *               m_write_banks[9];
@@ -288,7 +287,7 @@ protected:
 	uint16_t timer_value() const { return ((m_gime_registers[0x04] & 0x0f) << 8) | m_gime_registers[0x05]; }
 	void reset_timer();
 	void expire_timer(bool stop);
-	void schedule_timer(int ticks);
+	void schedule_timer(int ticks, bool count_now = false);
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
 	TIMER_CALLBACK_MEMBER(horizontal_border_interrupt);
 	TIMER_CALLBACK_MEMBER(vertical_border_interrupt);
@@ -300,6 +299,7 @@ protected:
 	void update_geometry();
 	std::pair<int, int> horizontal_active_area() const;
 	int clocks_since_scanline_start() const;
+	bool slow_cycle_can_start() const;
 	void update_rgb_palette();
 	void update_composite_palette();
 	void update_border(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock);

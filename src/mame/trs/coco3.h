@@ -65,10 +65,17 @@ protected:
 	void bind_rat_mouse(quadmouse_device &quad, int port_index);
 
 private:
+	// interrupt inputs of the CPU
+	template <unsigned Line> void cpu_irq_w(int state);
+	TIMER_CALLBACK_MEMBER(late_irq);
+
 	required_device<gime_device> m_gime;
 	required_ioport m_screen_config;
 	required_device<quadmouse_device> m_ratmouse_r;
 	required_device<quadmouse_device> m_ratmouse_l;
+
+	emu_timer *m_late_irq_timer[2]{};
+	uint8_t m_cpu_irq_state[2]{};
 };
 
 //**************************************************************************
