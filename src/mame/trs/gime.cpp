@@ -2207,8 +2207,14 @@ template<int xscale, int bits_per_pixel>
 inline uint32_t gime_device::emit_gime_graphics_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
 {
 	const uint8_t *data = &scanline->m_data[sample_start];
-	mc6847_friend_device::emit_graphics<bits_per_pixel, xscale>(data, sample_count, pixels, 0, palette);
-	return sample_count * (8 / bits_per_pixel) * xscale;
+	const uint32_t pixel_count = sample_count * (8 / bits_per_pixel) * xscale;
+
+	// With both color resolution bits set, real GIMEs only show palette 0
+	if ((scanline->m_ff99_value & 0x03) == 0x03)
+		std::fill_n(pixels, pixel_count, palette[0]);
+	else
+		mc6847_friend_device::emit_graphics<bits_per_pixel, xscale>(data, sample_count, pixels, 0, palette);
+	return pixel_count;
 }
 
 
