@@ -1576,13 +1576,6 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
 
 void gime_device::enter_body()
 {
-	// The 1986 GIME latches the start address as the first line of the active
-	// area begins, not at the start of the frame.  Luc Dion's GIMETST1 points
-	// $FF9D at other memory through vertical blanking and most of the top
-	// border and restores it a few lines before the picture.
-	if (!GIME_TYPE_1987)
-		m_video_position = get_video_base();
-
 	// VBORD is active outside the active area
 	m_vertical_border_timer->adjust(field_sync_delay(), 0);
 }
@@ -1660,6 +1653,13 @@ attotime gime_device::horizontal_sync_off_time()
 
 TIMER_CALLBACK_MEMBER(gime_device::vertical_border_interrupt)
 {
+	// The 1986 GIME latches the start address as the top border ends, not at
+	// the start of the frame.  Luc Dion's GIMETST1 points $FF9D at other
+	// memory through vertical blanking and most of the top border and restores
+	// it a few lines before the picture.
+	if (!GIME_TYPE_1987 && !param)
+		m_video_position = get_video_base();
+
 	set_interrupt_value(INTERRUPT_VBORD, param != 0);
 }
 
