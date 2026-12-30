@@ -2022,9 +2022,9 @@ void gime_device::update_geometry()
 			break;
 
 		case 0x20:
-			// 200 lines
+			// "200" lines, but Luc Dion measured 199 on 60 Hz GIMEs
 			top_border_scanlines = 23;
-			body_scanlines = 200;
+			body_scanlines = m_pal ? 200 : 199;
 			break;
 
 		case 0x40:
