@@ -170,6 +170,7 @@ protected:
 	bool                        m_row_advance_pending = false;
 	uint8_t                     m_horizontal_offset = 0;
 	bool                        m_horizontal_offset_latched = false;
+	bool                        m_horizontal_offset_taken = false;
 	uint8_t                     m_line_in_row;
 	scanline_record             m_scanlines[25+25+192+26+25];
 	bool                        m_displayed_rgb;

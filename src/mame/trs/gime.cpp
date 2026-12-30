@@ -115,6 +115,11 @@
 static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 40;
 static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 42;
 
+// The GIME takes the horizontal offset register this many VDG clocks (three
+// fast CPU cycles) before active video.  This matches real 1986 and 1987
+// GIMEs' captures of Luc Dion's GIMETORT.
+static constexpr int GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS = 6;
+
 // HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
 // scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
 // edges, field sync, VBORD and the line-rate timer against this falling edge.
@@ -276,6 +281,7 @@ void gime_device::device_start()
 	save_item(NAME(m_row_advance_pending));
 	save_item(NAME(m_horizontal_offset));
 	save_item(NAME(m_horizontal_offset_latched));
+	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
 	save_item(NAME(m_legacy_video));
 	save_item(NAME(m_palette_rotated_position));
@@ -409,6 +415,7 @@ void gime_device::device_reset()
 	m_row_advance_pending = false;
 	m_horizontal_offset = 0;
 	m_horizontal_offset_latched = false;
+	m_horizontal_offset_taken = false;
 
 	m_displayed_rgb = false;
 
@@ -1462,6 +1469,7 @@ void gime_device::new_frame()
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
 	m_horizontal_offset_latched = false;
+	m_horizontal_offset_taken = false;
 
 	/* latch in the vertical scroll position */
 	m_line_in_row = m_gime_registers[0x00] & 0x80 ? 0 : m_gime_registers[0x0c] & 0x0f;
@@ -1487,6 +1495,7 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 	{
 		m_row_advance_pending = (m_scanline_pitch != 0);
 		m_horizontal_offset_latched = false;
+		m_horizontal_offset_taken = false;
 	}
 
 	// HBORD starts at the end of the active area
@@ -1894,15 +1903,23 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	// height or pitch with the settings intended for the following line.
 	if (end_clock <= active_clock || start_clock >= active_end_clock)
 	{
+		// The GIME takes the horizontal offset shortly before active video
+		if (!m_horizontal_offset_taken && end_clock > active_clock - GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS)
+		{
+			m_horizontal_offset = m_gime_registers[0x0f];
+			m_horizontal_offset_taken = true;
+		}
 		update_border(physical_scanline, start_clock, end_clock);
 		return;
 	}
 
-	// Latch the horizontal offset at active-video start for all partial captures.
+	// Keep the same horizontal offset for all partial captures.
 	const bool first_capture = !m_horizontal_offset_latched;
 	if (first_capture)
 	{
-		m_horizontal_offset = m_gime_registers[0x0f];
+		if (!m_horizontal_offset_taken)
+			m_horizontal_offset = m_gime_registers[0x0f];
+		m_horizontal_offset_taken = true;
 		m_horizontal_offset_latched = true;
 	}
 
