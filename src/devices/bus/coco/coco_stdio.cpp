@@ -38,9 +38,9 @@
 
         mame coco2 -ext multi -ext:multi:slot1 stdio -ext:multi:slot4 fdc
 
-    For unbuffered typing without double echo, set up the terminal first:
-
-        stty -icanon -echo; mame coco3 -ext stdio; stty sane
+    If standard input is a terminal, its line buffering and echo are turned
+    off so each key reaches BASIC at once, and restored when MAME exits. This
+    is not done on Windows.
 
     Do not combine this with MAME's -console option, which also reads
     standard input.
@@ -62,11 +62,67 @@
 #include <io.h>
 #else
 #include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
 
 namespace {
+
+//**************************************************************************
+//  TERMINAL SETUP
+//**************************************************************************
+
+#ifndef _WIN32
+
+termios f_saved_termios;
+
+void restore_terminal()
+{
+	tcsetattr(STDIN_FILENO, TCSANOW, &f_saved_termios);
+}
+
+void restore_terminal_and_quit(int signum)
+{
+	// only async-signal-safe calls are allowed here
+	restore_terminal();
+	std::signal(signum, SIG_DFL);
+	raise(signum);
+}
+
+void setup_terminal()
+{
+	// a background job would be stopped for changing the terminal
+	if (!isatty(STDIN_FILENO) || (tcgetpgrp(STDIN_FILENO) != getpgrp()) || tcgetattr(STDIN_FILENO, &f_saved_termios))
+		return;
+
+	std::atexit(restore_terminal);
+	for (int const signum : { SIGHUP, SIGINT, SIGQUIT, SIGTERM })
+	{
+		// leave signals alone if something else handles or ignores them
+		struct sigaction current;
+		if (!sigaction(signum, nullptr, &current) && !(current.sa_flags & SA_SIGINFO) && (current.sa_handler == SIG_DFL))
+			std::signal(signum, restore_terminal_and_quit);
+	}
+
+	// deliver each key at once, and let BASIC do the echo
+	termios settings = f_saved_termios;
+	settings.c_lflag &= ~(ICANON | ECHO);
+	settings.c_cc[VMIN] = 1;
+	settings.c_cc[VTIME] = 0;
+	tcsetattr(STDIN_FILENO, TCSANOW, &settings);
+}
+
+#else
+
+void setup_terminal()
+{
+}
+
+#endif
+
 
 //**************************************************************************
 //  STANDARD INPUT READER
@@ -106,6 +162,7 @@ private:
 
 	stdin_reader()
 	{
+		setup_terminal();
 		std::thread([this] () { run(); }).detach();
 	}
 
