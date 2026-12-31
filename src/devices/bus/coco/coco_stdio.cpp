@@ -39,9 +39,9 @@
         mame coco2 -ext multi -ext:multi:slot1 stdio -ext:multi:slot4 fdc
 
     If standard input is a terminal, its line buffering and echo are turned
-    off so each key reaches BASIC at once, and restored when MAME exits. The
-    End key sends BREAK, and discards any typed-ahead input so that it always
-    stops the program. None of this is done on Windows.
+    off so each key reaches BASIC at once, and restored when MAME exits. Esc
+    and End send BREAK, and discard any typed-ahead input so that they always
+    stop the program. None of this is done on Windows.
 
     Do not combine this with MAME's -console option, which also reads
     standard input.
@@ -183,9 +183,13 @@ private:
 #endif
 	}
 
-	// returns the length of the End key's escape sequence, or 0 if not found
-	static int match_end_key(std::string_view input)
+	// returns the length of the code sent by Esc or End, or 0 if not found
+	static int match_break_key(std::string_view input)
 	{
+		// other keys send ESC and more characters, all at once
+		if ((input[0] == '\x1b') && ((input.length() == 1) || (input[1] == '\x1b')))
+			return 1;
+
 		for (std::string_view const sequence : { "\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~", "\x1b[1;2F" })
 		{
 			if (input.substr(0, sequence.length()) == sequence)
@@ -217,8 +221,7 @@ private:
 			{
 				if (terminal)
 				{
-					// terminals send the whole sequence at once
-					int const matched = match_end_key(std::string_view(reinterpret_cast<char const *>(&buffer[i]), length - i));
+					int const matched = match_break_key(std::string_view(reinterpret_cast<char const *>(&buffer[i]), length - i));
 					if (matched)
 					{
 						send_break();
