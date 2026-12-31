@@ -39,8 +39,9 @@
         mame coco2 -ext multi -ext:multi:slot1 stdio -ext:multi:slot4 fdc
 
     If standard input is a terminal, its line buffering and echo are turned
-    off so each key reaches BASIC at once, and restored when MAME exits. This
-    is not done on Windows.
+    off so each key reaches BASIC at once, and restored when MAME exits. The
+    End key sends BREAK, and discards any typed-ahead input so that it always
+    stops the program. None of this is done on Windows.
 
     Do not combine this with MAME's -console option, which also reads
     standard input.
@@ -56,6 +57,7 @@
 #include <cstdio>
 #include <mutex>
 #include <queue>
+#include <string_view>
 #include <thread>
 
 #ifdef _WIN32
@@ -141,20 +143,22 @@ public:
 		return *s_instance;
 	}
 
-	// returns 0 if nothing is waiting
-	u8 peek()
+	// returns 0 if nothing is waiting, or if only BREAK and pause are wanted
+	// and something else is next
+	u8 get(bool break_check)
 	{
-		std::lock_guard<std::mutex> lock(m_mutex);
-		return m_queue.empty() ? 0 : m_queue.front();
-	}
-
-	void pop()
-	{
+		u8 key;
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_queue.empty())
+				return 0;
+			key = m_queue.front();
+			if (break_check && (key != 0x03) && (key != 0x13))
+				return 0;
 			m_queue.pop();
 		}
 		m_space_available.notify_one();
+		return key;
 	}
 
 private:
@@ -179,8 +183,31 @@ private:
 #endif
 	}
 
+	// returns the length of the End key's escape sequence, or 0 if not found
+	static int match_end_key(std::string_view input)
+	{
+		for (std::string_view const sequence : { "\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~", "\x1b[1;2F" })
+		{
+			if (input.substr(0, sequence.length()) == sequence)
+				return sequence.length();
+		}
+		return 0;
+	}
+
+	void send_break()
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_queue = std::queue<u8>();
+		m_queue.push(0x03);
+	}
+
 	void run()
 	{
+#ifdef _WIN32
+		bool const terminal = false;
+#else
+		bool const terminal = isatty(STDIN_FILENO);
+#endif
 		u8 buffer[256];
 		bool last_was_cr = false;
 		int length;
@@ -188,6 +215,19 @@ private:
 		{
 			for (int i = 0; i < length; i++)
 			{
+				if (terminal)
+				{
+					// terminals send the whole sequence at once
+					int const matched = match_end_key(std::string_view(reinterpret_cast<char const *>(&buffer[i]), length - i));
+					if (matched)
+					{
+						send_break();
+						last_was_cr = false;
+						i += matched - 1;
+						continue;
+					}
+				}
+
 				u8 ch = buffer[i];
 				bool const skip = (ch == 0x00) || ((ch == 0x0a) && last_was_cr);
 				last_was_cr = (ch == 0x0d);
@@ -389,11 +429,10 @@ void coco_stdio_device::basic_tap(offs_t offset, u8 &data)
 
 void coco_stdio_device::keyin_entry(offs_t offset, u8 &data)
 {
-	u8 const key = stdin_reader::instance().peek();
-	if (!key || ((key != 0x03) && (key != 0x13) && called_from_break_check()))
+	u8 const key = stdin_reader::instance().get(called_from_break_check());
+	if (!key)
 		return;
 
-	stdin_reader::instance().pop();
 	m_key = key;
 	m_next = offset + 1;
 	data = 0x86; // LDA #
