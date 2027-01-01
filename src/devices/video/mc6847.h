@@ -326,6 +326,9 @@ protected:
 		}
 	}
 
+	// forces the next screen update to redraw
+	void set_video_changed() { m_video_changed = true; }
+
 	// checks to see if the video has changed
 	ATTR_FORCE_INLINE bool has_video_changed()
 	{
@@ -452,11 +455,13 @@ protected:
 	const uint16_t m_lines_top_border;
 	const uint16_t m_lines_until_vblank;
 	const uint16_t m_lines_until_retrace;
+	uint16_t m_extra_scanlines = 0;     // that lengthen this field
 
 	bool is_top_pal_padding_line(int scanline) const;
 	bool is_bottom_pal_padding_line(int scanline) const;
 	bool is_pal_padding_line(int scanline) const;
 	virtual attotime field_sync_delay();
+	int field_sync_falling_edge_scanline() const { return m_field_sync_falling_edge_scanline + m_extra_scanlines; }
 	virtual attotime horizontal_sync_off_time();
 	void adjust_horizontal_sync_off(attotime duration) { m_hsync_off_timer->adjust(duration, 0); }
 	uint16_t scanline_count() const { return m_physical_scanline; }

@@ -221,6 +221,9 @@ protected:
 	uint32_t                    m_row_requests = 0;
 	scanline_record             m_scanlines[25+25+192+26+25+1]; // the last is for lines too low to show
 	uint16_t                    m_scanlines_recorded = 0;
+	attotime                    m_interrupt_time;           // of the last interrupts
+	uint8_t                     m_late_irq = 0;             // those that set a flag
+	uint8_t                     m_late_firq = 0;
 	uint16_t                    m_previous_scanlines_recorded = 0;
 	bool                        m_displayed_rgb;
 
@@ -288,6 +291,7 @@ protected:
 	void change_gime_irq(uint8_t data);
 	void change_gime_firq(uint8_t data);
 	uint8_t active_interrupt_sources() const;
+	uint8_t late_interrupts() const;
 
 	ATTR_FORCE_INLINE void set_interrupt_value(uint8_t interrupt, bool value)
 	{
@@ -312,6 +316,7 @@ protected:
 	const char *timer_type_string();
 	uint16_t timer_value() const { return ((m_gime_registers[0x04] & 0x0f) << 8) | m_gime_registers[0x05]; }
 	void reset_timer();
+	void change_timer_clock();
 	void expire_timer(bool stop);
 	void schedule_timer(int ticks, bool count_now = false);
 	TIMER_CALLBACK_MEMBER(timer_elapsed);
@@ -322,6 +327,7 @@ protected:
 
 	// video
 	bool update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect, const pixel_t *palette);
+	void update_field_length();
 	void update_geometry();
 	std::pair<int, int> horizontal_active_area() const;
 	int clocks_since_scanline_start() const;

@@ -258,6 +258,7 @@ void mc6847_friend_device::device_start()
 	save_item(NAME(m_logical_scanline_zone));
 	save_item(NAME(m_horizontal_sync));
 	save_item(NAME(m_field_sync));
+	save_item(NAME(m_extra_scanlines));
 	save_item(NAME(m_video_changed));
 	save_item(NAME(m_partial_scanline_clocks));
 
@@ -314,8 +315,8 @@ void mc6847_friend_device::update_field_sync_timer()
 {
 	// field sync is expected high from the line before vblanking starts (i.e., from last
 	// vertical retracing line) until but excluding m_field_sync_falling_edge_scanline
-	bool expected_field_sync = (m_physical_scanline < m_field_sync_falling_edge_scanline)
-		|| (m_physical_scanline >= m_lines_until_vblank - 1);
+	bool expected_field_sync = (m_physical_scanline < field_sync_falling_edge_scanline())
+		|| (m_physical_scanline >= m_lines_until_vblank + m_extra_scanlines - 1);
 
 	// do we need to adjust the timer?
 	if (expected_field_sync != m_field_sync)
@@ -493,13 +494,13 @@ inline void mc6847_friend_device::next_scanline(int count)
 		m_logical_scanline_zone = SCANLINE_ZONE_TOP_BORDER;
 		new_frame();
 	}
-	else if ((m_logical_scanline_zone < SCANLINE_ZONE_VBLANK) && (m_physical_scanline >= m_lines_until_vblank))
+	else if ((m_logical_scanline_zone < SCANLINE_ZONE_VBLANK) && (m_physical_scanline >= m_lines_until_vblank + m_extra_scanlines))
 	{
 		/* we're now into vblank */
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_VBLANK;
 	}
-	else if ((m_logical_scanline_zone < SCANLINE_ZONE_RETRACE) && (m_physical_scanline >= m_lines_until_retrace))
+	else if ((m_logical_scanline_zone < SCANLINE_ZONE_RETRACE) && (m_physical_scanline >= m_lines_until_retrace + m_extra_scanlines))
 	{
 		/* we're now into retrace */
 		m_logical_scanline = 0;

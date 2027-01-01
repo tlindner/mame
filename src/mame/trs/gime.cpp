@@ -187,6 +187,19 @@ static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
 static constexpr int GIME_HSYNC_DELAY_PIXEL_CLOCKS = 1;
 static constexpr int GIME_HBORD_DELAY_CLOCKS = 1;
 
+// A read of $FF92 or $FF93 misses an interrupt that came less than this long
+// before it, and leaves it for the next read.  Enabling HBORD still flags it if
+// it ended less than this long before the write.  Luc Dion's GIMESCAN shows both,
+// by how HBORD moves with the width of the dots.
+static constexpr int GIME_INTERRUPT_READ_CLOCKS = 6;
+static constexpr int GIME_HBORD_ENABLE_CLOCKS = 12;
+
+// Scanlines in a field at 60 Hz and 50 Hz, as Luc Dion measured, and those from
+// field sync falling to our first one
+static constexpr int GIME_FIELD_LINES_60HZ = 263;
+static constexpr int GIME_FIELD_LINES_50HZ = 314;
+static constexpr int GIME_FIELD_SYNC_LINES = 18;
+
 // The GIME counts 114 fast CPU cycles in a scanline, of eight pixels each.  Our
 // scanline starts at the first of these positions within that count.  The others
 // place our narrow active video and our screen in it.
@@ -376,6 +389,9 @@ void gime_device::device_start()
 	save_item(NAME(m_line_in_row));
 	save_item(NAME(m_legacy_video));
 	save_item(NAME(m_scanlines_recorded));
+	save_item(NAME(m_interrupt_time));
+	save_item(NAME(m_late_irq));
+	save_item(NAME(m_late_firq));
 	save_item(NAME(m_previous_scanlines_recorded));
 	save_item(NAME(m_picture_open));
 	save_item(NAME(m_picture_tracker.m_open));
@@ -594,8 +610,9 @@ ioport_constructor gime_device::device_input_ports() const
 //  point, would flag an interrupt.  At this point, the timer starts back up
 //  again.
 //
-//  Writing $FF94 (or changing TINS) loads the timer, which then counts down
-//  and flags an interrupt when it passes zero, on the value plus one'th tick.
+//  Writing $FF94 loads the timer, which then counts down and flags an
+//  interrupt when it passes zero, on the value plus one'th tick.  Changing
+//  TINS only changes what it counts.
 //  The 1986 GIME spends one more tick reloading, so after that the interrupt
 //  comes every value plus two ticks; the 1987 GIME every value plus one.  The
 //  slow timer ticks when HS falls; the fast timer ticks every eight master
@@ -783,6 +800,23 @@ void gime_device::schedule_timer(int ticks, bool count_now)
 
 		m_gime_clock_timer->adjust(clocks_to_attotime(first + (ticks - 1) * period));
 	}
+}
+
+
+
+//-------------------------------------------------
+//  change_timer_clock - TINS has changed
+//-------------------------------------------------
+
+void gime_device::change_timer_clock()
+{
+	if (m_gime_clock_timer->expire().is_never())
+		return;
+
+	// how many ticks of the other clock were left?
+	const int period = (timer_type() == GIME_TIMER_279NSEC) ? 228 * 8 : 8;
+	const int clocks = int(attotime_to_clocks(m_gime_clock_timer->remaining() + clocks_to_attotime(1) / 2));
+	schedule_timer(std::max((clocks + period - 1) / period, 1));
 }
 
 
@@ -989,13 +1023,19 @@ inline uint8_t gime_device::read_gime_register(offs_t offset)
 	switch(offset)
 	{
 		case 2: // $FF92 - read pending IRQs
-			result = m_irq;
-			change_gime_irq(0);
+			{
+				const uint8_t late = late_interrupts() & m_late_irq;
+				result = m_irq & ~late;
+				change_gime_irq(late);
+			}
 			break;
 
 		case 3: // $FF93 - read pending FIRQs
-			result = m_firq;
-			change_gime_firq(0);
+			{
+				const uint8_t late = late_interrupts() & m_late_firq;
+				result = m_firq & ~late;
+				change_gime_firq(late);
+			}
 			break;
 
 #ifdef NOPE_NOT_READABLE
@@ -1160,9 +1200,9 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			if (xorval & 0x01)
 				update_memory();
 
-			// Reset the timer with the _original_ value.  (This is correct!)
+			// The timer keeps its count
 			if (xorval & 0x20)
-				reset_timer();
+				change_timer_clock();
 			break;
 
 		case 0x02:
@@ -1261,6 +1301,11 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				change_row_requests(m_gime_registers[0x09]);
 				add_resolution_change(GIME_MODE_CHANGE_DELAY);
 				change_horizontal_edges(data ^ xorval, m_gime_registers[0x09]);
+			}
+			if (xorval & 0x08)
+			{
+				update_field_length();
+				update_geometry();
 			}
 
 			break;
@@ -1552,13 +1597,23 @@ TIMER_CALLBACK_MEMBER(gime_device::cpu_clock_changed)
 
 void gime_device::interrupt_rising_edge(uint8_t interrupt)
 {
+	if (!late_interrupts())
+		m_late_irq = m_late_firq = 0;
+	m_interrupt_time = machine().time();
+
 	// evaluate IRQ
 	if (m_gime_registers[0x02] & interrupt)
+	{
+		m_late_irq |= interrupt & ~m_irq;
 		change_gime_irq(m_irq | interrupt);
+	}
 
 	// evaluate FIRQ
 	if (m_gime_registers[0x03] & interrupt)
+	{
+		m_late_firq |= interrupt & ~m_firq;
 		change_gime_firq(m_firq | interrupt);
+	}
 }
 
 
@@ -1675,8 +1730,17 @@ void gime_device::new_frame()
 		m_line_in_row = 0;
 
 	/* update the geometry, as appropriate */
+	update_field_length();
 	if (legacy_video_changed)
 		update_geometry();
+
+	// fit the screen to the field
+	if (!m_pal && screen().height() != GIME_FIELD_LINES_60HZ + m_extra_scanlines)
+	{
+		const int lines = GIME_FIELD_LINES_60HZ + m_extra_scanlines;
+		screen().configure(912, lines, rectangle(0, SCREEN_WIDTH - 1, 1, 239 + m_extra_scanlines), clocks_to_attotime(lines * 228 * 8));
+		set_video_changed();
+	}
 }
 
 
@@ -1944,6 +2008,18 @@ bool gime_device::slow_cycle_can_start() const
 
 
 //-------------------------------------------------
+//  late_interrupts - whether the last interrupts
+//  came too late for a read now, as a mask
+//-------------------------------------------------
+
+uint8_t gime_device::late_interrupts() const
+{
+	return (machine().time() - m_interrupt_time < clocks_to_attotime(GIME_INTERRUPT_READ_CLOCKS)) ? 0xff : 0x00;
+}
+
+
+
+//-------------------------------------------------
 //  active_interrupt_sources
 //-------------------------------------------------
 
@@ -1953,7 +2029,7 @@ uint8_t gime_device::active_interrupt_sources() const
 	// out here
 	const auto [start, end] = horizontal_active_area();
 	const int clocks = clocks_since_scanline_start();
-	const bool hbord = clocks < start || clocks >= end;
+	const bool hbord = clocks - GIME_HBORD_ENABLE_CLOCKS < start || clocks >= end;
 	return m_interrupt_value | (hbord ? INTERRUPT_HBORD : 0);
 }
 
@@ -2226,7 +2302,9 @@ int gime_device::dot_delay(uint8_t ff98, uint8_t ff99)
 	if (ff98 & 0x80)
 	{
 		const int row_size = BIT(ff99, 3, 2), depth = BIT(ff99, 0, 2);
-		dot_shift = (row_size == 3 && depth == 0) ? 0 : std::min(2 - row_size + depth, 3);
+		// asking for more than 640 dots gives the widest ones, and color depth
+		// 3 counts as 2
+		dot_shift = (row_size == 3 && depth == 0) ? 3 : std::min(2 - row_size + std::min<int>(depth, 2), 3);
 	}
 	else
 		dot_shift = 1 - BIT(ff99, 4);
@@ -2966,6 +3044,35 @@ void gime_device::record_partial_body_scanline(uint16_t physical_scanline, uint1
 
 
 //-------------------------------------------------
+//  update_field_length - how many scanlines the
+//  50 Hz bit gives this field.  Turning it off
+//  late ends the field at the next count that
+//  has the bits of the last one at 60 Hz set.
+//-------------------------------------------------
+
+void gime_device::update_field_length()
+{
+	// the PAL machine always has its longer field, and once field sync has
+	// fallen the next field is the one to change
+	if (m_pal || scanline_count() >= field_sync_falling_edge_scanline())
+		return;
+
+	const int line = scanline_count() + GIME_FIELD_SYNC_LINES;
+	int lines = GIME_FIELD_LINES_50HZ;
+	if (!(m_gime_registers[0x08] & 0x08))
+	{
+		const int last = GIME_FIELD_LINES_60HZ - 2;
+		lines = std::max(GIME_FIELD_LINES_60HZ, line + 1);
+		while (((lines - 2) & last) != last)
+			lines++;
+	}
+	if (lines > line)
+		m_extra_scanlines = lines - GIME_FIELD_LINES_60HZ;
+}
+
+
+
+//-------------------------------------------------
 //  update_geometry
 //-------------------------------------------------
 
@@ -3004,6 +3111,15 @@ void gime_device::update_geometry()
 
 		default:
 			fatalerror("Should not get here\n");
+	}
+
+	// the picture is lower in the longer 50 Hz field, and "200" lines are 201
+	if (!m_pal && (m_gime_registers[8] & 0x08) && body_scanlines != uint16_t(~0))
+	{
+		const bool lines_200 = (m_gime_registers[9] & 0x60) == 0x20;
+		top_border_scanlines += lines_200 ? 25 : 27;
+		if (lines_200)
+			body_scanlines = 201;
 	}
 
 	// bit 3 of $FF99 controls "wideness"
