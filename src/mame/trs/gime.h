@@ -343,6 +343,7 @@ protected:
 	static int dot_delay(uint8_t ff98, uint8_t ff99);
 	int edge_delay(uint8_t ff98, uint8_t ff99) const;
 	uint32_t row_requests(uint8_t ff99) const;
+	uint32_t legacy_row_scale() const;
 	void toggle_row_address(uint32_t bits);
 	void settle_row_address(uint32_t requests);
 	void change_row_requests(uint8_t old_ff99);
@@ -366,7 +367,8 @@ protected:
 	// rendering sampled graphics
 	typedef uint32_t (gime_device::*emit_samples_proc)(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	uint32_t emit_dummy_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
-	template<int xscale, bool overlapping_colors = false>
+	uint32_t emit_narrow_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, bool long_row, uint8_t mode, pixel_t *pixels, const pixel_t *palette);
+	template<int xscale, bool overlapping_colors = false, bool narrow = false>
 	uint32_t emit_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start);
 	static int underline_line(uint8_t ff98);
 	template<int xscale>

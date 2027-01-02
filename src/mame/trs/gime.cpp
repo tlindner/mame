@@ -107,9 +107,9 @@
         Measurements of both chips (CC BY 4.0).  Used for the interrupt,
         border and field sync timing, the timer, when the video start address
         is taken, the text blink rate, the 199 line mode, 20 byte rows, color
-        depth 3, the marks left by palette accesses, and pictures in the side
-        borders.  Daniel Spears measured the length of the palette marks on the
-        1987 GIME.
+        depth 3, the marks left by palette accesses, bit 4 of $FF99 in the
+        legacy modes, and pictures in the side borders.  Daniel Spears measured
+        the length of the palette marks on the 1987 GIME.
 
     https://github.com/Frozenbeefpie/gime-twins
         GIME Twins, a model of both chips (MIT License).  Used for the row
@@ -1144,7 +1144,7 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 	if ((offset == 0x08 || offset == 0x09 || offset == 0x0f) && xorval)
 		advance_picture(scanline_position((offset == 0x08) ? GIME_MODE_CHANGE_DELAY : GIME_RESOLUTION_CHANGE_DELAY));
 	if (((offset == 0x08 && (xorval & 0x87)) || (offset == 0x09 && (xorval & 0x1f))
-		|| (offset == 0x0f && xorval)) && !m_legacy_video)
+		|| (offset == 0x0f && xorval)) && (!m_legacy_video || (offset == 0x09 && (xorval & 0x10))))
 	{
 		// Flush before mode, row height or offset changes.  A write before the
 		// active area leaves the pending row advance alone, so the new height
@@ -2464,6 +2464,18 @@ void gime_device::start_row()
 
 
 //-------------------------------------------------
+//  legacy_row_scale - how many times as long bit 4
+//  of $FF99 makes a row in the legacy modes
+//-------------------------------------------------
+
+uint32_t gime_device::legacy_row_scale() const
+{
+	return (m_ff22_value & MODE_AG) ? 4 : 2;
+}
+
+
+
+//-------------------------------------------------
 //  record_scanline_res
 //-------------------------------------------------
 
@@ -2627,7 +2639,8 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		if (m_line_in_row >= std::min(m_scanline_lines_per_row, get_lines_per_row()))
 		{
 			m_line_in_row = 0;
-			m_video_position += m_scanline_pitch;
+			// bit 4 of $FF99 counts as it is now, not as it was for the row
+			m_video_position += m_scanline_pitch * (BIT(ff99, 4) ? legacy_row_scale() : 1);
 		}
 		m_row_advance_pending = false;
 	}
@@ -2649,7 +2662,9 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	{
 		/* legacy video */
 		update_value(&m_scanlines[physical_scanline].m_ff22_value, m_ff22_value);
+		update_value(&m_scanlines[physical_scanline].m_ff99_value, ff99);
 
+		const bool narrow = BIT(ff99, 4);
 		switch(m_ff22_value & (MODE_AG|MODE_GM2|MODE_GM1|MODE_GM0))
 		{
 			case MODE_AG:
@@ -2660,7 +2675,11 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			case MODE_AG|MODE_GM2:
 			case MODE_AG|MODE_GM2|MODE_GM1:
 			case MODE_AG|MODE_GM2|MODE_GM1|MODE_GM0:
-				if (m_sam_state & SAM_STATE_V0)
+				if (narrow && (m_sam_state & SAM_STATE_V0))
+					pitch = record_scanline_res<64, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else if (narrow)
+					pitch = record_scanline_res<128, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else if (m_sam_state & SAM_STATE_V0)
 					pitch = record_scanline_res<16, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
 				else
 					pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
@@ -2675,13 +2694,18 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			case MODE_GM2|MODE_GM0:
 			case MODE_GM2|MODE_GM1:
 			case MODE_GM2|MODE_GM1|MODE_GM0:
-				pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				if (narrow)
+					pitch = record_scanline_res<64, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else
+					pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
 				break;
 
 			default:
 				/* should not get here */
 				fatalerror("Should not get here\n");
 		}
+		if (narrow)
+			pitch /= legacy_row_scale();
 	}
 	else
 	{
@@ -3145,16 +3169,88 @@ uint32_t gime_device::emit_dummy_samples(const scanline_record *scanline, int sa
 }
 
 //-------------------------------------------------
+//  emit_narrow_mc6847_samples - legacy modes with
+//  bit 4 of $FF99 set
+//
+//  The GIME reads twice as many characters or four
+//  times as many graphics bytes for a row, and the
+//  dots get narrower to match.  PMODE 4's would be
+//  narrower than the GIME can make them, so they
+//  become the widest ones, and each shows the first
+//  bit of two bytes.  Captures of a real 1987 GIME
+//  show this in text, semigraphics and all PMODEs;
+//  Luc Dion found the same on both GIMEs for text,
+//  semigraphics and PMODE 4.
+//-------------------------------------------------
+
+uint32_t gime_device::emit_narrow_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, bool long_row, uint8_t mode, pixel_t *pixels, const pixel_t *palette)
+{
+	const uint8_t *data = &scanline->m_data[sample_start];
+	if (!(mode & MODE_AG))
+	{
+		if (!(mode & MODE_AS))
+			return super::emit_mc6847_samples<1>(mode, data, sample_count, pixels, palette, super::m_charrom_cb, sample_start, scanline->m_line_in_row);
+
+		// a semigraphics block only has room for its left half
+		for (int i = 0; i < sample_count; i++)
+		{
+			pixel_t block[16];
+			super::emit_mc6847_samples<2>(mode, &data[i], 1, block, palette, super::m_charrom_cb, sample_start + i, scanline->m_line_in_row);
+			std::copy_n(block, 8, &pixels[i * 8]);
+		}
+		return sample_count * 8;
+	}
+
+	if (mode & MODE_GM0)
+	{
+		// two colors
+		const pixel_t *const colors = &palette[(mode & MODE_CSS) ? 10 : 8];
+		if (!long_row)
+		{
+			super::emit_graphics<1, 1>(data, sample_count, pixels, 0, colors);
+			return sample_count * 8;
+		}
+
+		// The modes that show bits 6, 4, 2 and 0 twice should start with bit 6,
+		// but this has not been measured
+		const int bit = ((mode & (MODE_GM2|MODE_GM1)) == (MODE_GM2|MODE_GM1)) ? 7 : 6;
+		for (int i = 0; i < sample_count; i++)
+			std::fill_n(&pixels[i * 4], 4, colors[BIT(scanline->m_data[(sample_start + i) & ~1], bit)]);
+		return sample_count * 4;
+	}
+
+	// four colors
+	const pixel_t *const colors = &palette[(mode & MODE_CSS) ? 4 : 0];
+	if (long_row)
+	{
+		super::emit_graphics<2, 1>(data, sample_count, pixels, 0, colors);
+		return sample_count * 4;
+	}
+	if (!(mode & (MODE_GM2|MODE_GM1)))
+	{
+		super::emit_graphics<2, 2>(data, sample_count, pixels, 0, colors);
+		return sample_count * 8;
+	}
+
+	// the shifter advances one bit per color here, see emit_mc6847_samples
+	for (int i = 0; i < sample_count * 8; i++)
+		pixels[i] = colors[((data[i / 8] << (i & 7)) >> 6) & 3];
+	return sample_count * 8;
+}
+
+//-------------------------------------------------
 //  emit_mc6847_samples
 //-------------------------------------------------
 
-template<int xscale, bool overlapping_colors>
+template<int xscale, bool overlapping_colors, bool narrow>
 inline uint32_t gime_device::emit_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
 {
 	const uint8_t mode = scanline->m_mode[sample_start];
 	const auto emit = [&](uint8_t css_mode, pixel_t *output)
 	{
 		const uint8_t *data = &scanline->m_data[sample_start];
+		if constexpr (narrow)
+			return emit_narrow_mc6847_samples(scanline, sample_start, sample_count, xscale == 1, css_mode, output, palette);
 		if constexpr (overlapping_colors)
 		{
 			// In 16-byte legacy four-color modes the shifter advances one bit
@@ -3368,7 +3464,9 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 	/* offset the pixel counts depending on wide */
 	pixels += left_border;
 
-	const bool artifacting = m_legacy_video && (sample_count > 0) && m_artifacter.get_ntsc_artifacting();
+	// artifacts are worked out for dots of two pixels, which narrow dots do not fit
+	const bool narrow = m_legacy_video && (scanline->m_ff99_value & 0x10);
+	const bool artifacting = m_legacy_video && !narrow && (sample_count > 0) && m_artifacter.get_ntsc_artifacting();
 	uint8_t artifact_modes[256]{};
 	pixel_t artifact_colors[256][2]{};
 
@@ -3479,6 +3577,14 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 		{
 			/* this is a border scanline */
 			render_scanline<0, &gime_device::emit_dummy_samples>(scanline, pixels, min_x, max_x, &resolver);
+		}
+		else if (m_legacy_video && (scanline->m_ff99_value & 0x10))
+		{
+			/* this is a legacy body scanline with narrow dots */
+			if ((scanline->m_ff22_value & MODE_AG) && !(m_sam_state & SAM_STATE_V0))
+				render_scanline<128, &gime_device::emit_mc6847_samples<1, false, true>>(scanline, pixels, min_x, max_x, &resolver);
+			else
+				render_scanline<64, &gime_device::emit_mc6847_samples<2, false, true>>(scanline, pixels, min_x, max_x, &resolver);
 		}
 		else if (m_legacy_video)
 		{
