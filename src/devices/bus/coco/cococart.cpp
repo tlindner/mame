@@ -54,6 +54,7 @@
 #include "coco_rs232.h"
 #include "coco_sdc.h"
 #include "coco_ssc.h"
+#include "coco_stdio.h"
 #include "coco_stecomp.h"
 #include "coco_sym12.h"
 #include "coco_wpk.h"
@@ -857,6 +858,7 @@ void coco_cart_add_basic_devices(device_slot_interface &device)
 	device.option_add("rs232", COCO_RS232);
 	device.option_add("ssc", COCO_SSC);
 	device.option_add("ssfm", DRAGON_MSX2);
+	device.option_add("stdio", COCO_STDIO);
 	device.option_add("stecomp", COCO_STEREO_COMPOSER);
 	device.option_add("sym12", COCO_SYM12);
 	device.option_add("wpk", COCO_WPK);
