@@ -52,6 +52,7 @@
 #include "coco_psg.h"
 #include "coco_ram.h"
 #include "coco_rs232.h"
+#include "coco_sdc.h"
 #include "coco_ssc.h"
 #include "coco_stecomp.h"
 #include "coco_sym12.h"
@@ -493,6 +494,11 @@ u32 cococart_slot_device::get_cart_size()
 	return 0x8000;
 }
 
+bool cococart_slot_device::cts_read_is_dynamic()
+{
+	return m_cart && m_cart->cts_read_is_dynamic();
+}
+
 //-------------------------------------------------
 //  set_cart_base_update
 //-------------------------------------------------
@@ -745,6 +751,18 @@ u32 device_cococart_interface::get_cart_size()
 
 
 //-------------------------------------------------
+//  cts_read_is_dynamic - whether cartridge ROM
+//  reads must reach the device even when the host
+//  maps get_cart_base() directly
+//-------------------------------------------------
+
+bool device_cococart_interface::cts_read_is_dynamic()
+{
+	return false;
+}
+
+
+//-------------------------------------------------
 //  set_cart_base_update
 //-------------------------------------------------
 
@@ -861,6 +879,7 @@ void coco_cart_add_fdcs(device_slot_interface &device)
 	device.option_add("cp450_fdc", CP450_FDC);
 	device.option_add("fdc", COCO_FDC);
 	device.option_add("scii", COCO_SCII);
+	device.option_add("sdc", COCO_SDC);
 }
 
 
@@ -912,6 +931,7 @@ void dragon_cart_add_fdcs(device_slot_interface &device)
 {
 	device.option_add("dragon_fdc", DRAGON_FDC);
 	device.option_add("premier_fdc", PREMIER_FDC);
+	device.option_add("sdc", DRAGON_SDC);
 	device.option_add("sdtandy_fdc", SDTANDY_FDC);
 }
 

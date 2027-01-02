@@ -1,6 +1,6 @@
 // license:BSD-3-Clause
 // copyright-holders:Nathan Woods
-// thanks-to:Sean Riddle
+// thanks-to:Sean Riddle, Luc Dion, Stephen Dennis
 /*********************************************************************
 
     gime.cpp
@@ -88,6 +88,42 @@
     kbchk: Keyboard interrupt test.
            https://github.com/callsop/coco-test
 
+    GIMESCAN, GIMETORT, GIMETST1: Luc Dion's tests of GIME timing, interrupts
+    and changes made within a scanline.
+
+    GIMEBRD, GIMERIB, GIMEOVR: Luc Dion's tests of pictures in the side
+    borders.  GIMEOVR also measures how they change the 1986 GIME's frame.
+
+    OVERSCAN: Shows a picture across both side borders on a 1987 GIME.
+
+**********************************************************************
+
+    CREDITS
+
+    Much of the timing here comes from Luc Dion's work on real 1986 and 1987
+    GIMEs:
+
+    https://github.com/Frozenbeefpie/gime-measurements
+        Measurements of both chips (CC BY 4.0).  Used for the interrupt,
+        border and field sync timing, the timer, when the video start address
+        is taken, the text blink rate, the 199 line mode, 20 byte rows, color
+        depth 3, the marks left by palette accesses, bit 4 of $FF99 in the
+        legacy modes, and pictures in the side borders.  Daniel Spears measured
+        the length of the palette marks on the 1987 GIME.
+
+    https://github.com/Frozenbeefpie/gime-twins
+        GIME Twins, a model of both chips (MIT License).  Used for the row
+        address of both GIMEs and row counter of the 1986 GIME, for the fetch
+        and shift timing behind mode changes within a scanline, for where the
+        picture starts and ends, and for how the width of the dots delays HS
+        and HBORD.
+
+    GIME Twins credits its equations read from the dies of both chips to
+    Stephen Dennis's gime-die project (MIT License), which also confirmed the
+    text blink rate on the 1986 GIME:
+
+    https://github.com/brazilofmux/gime-die
+
 **********************************************************************/
 
 
@@ -107,11 +143,90 @@
 #define GIME_TYPE_1987          0
 #define NO_ATTRIBUTE            0x80
 
-// Active-video offsets from HS rise, in VDG clocks.  Keep the legacy
-// CSS-test alignment; native video starts about 247 pixel clocks after
-// HS falls (64 pixel clocks before our HS-rise scanline boundary).
-static constexpr int GIME_LEGACY_ACTIVE_VIDEO_CLOCK = 33;
-static constexpr int GIME_NATIVE_ACTIVE_VIDEO_CLOCK = 46;
+// Active-video offset from HS rise, in VDG clocks.  In native video it matches
+// real 1986 and 1987 GIMEs' captures of Luc Dion's GIMETST1, whose title screen
+// changes the palette six times a line.  In legacy video it matches a real CoCo
+// 3's capture of Dragon Fire's mid-line CSS changes at the castle window edges.
+static constexpr int GIME_ACTIVE_VIDEO_CLOCK = 42;
+
+// HBORD is timed as if active video was this many VDG clocks after HS rise
+static constexpr int GIME_HBORD_ACTIVE_VIDEO_CLOCK = 40;
+
+// master clocks in a CPU cycle at the fast rate
+static constexpr int GIME_FAST_CYCLE_CLOCKS = 16;
+
+// Time to give the CPU to run for one fast cycle.  It only runs the cycles that
+// fit before a timer expires, so allow a little more in case of rounding.
+static constexpr int GIME_ONE_FAST_CYCLE_CLOCKS = GIME_FAST_CYCLE_CLOCKS + 4;
+
+// The GIME takes the horizontal offset register this many VDG clocks (three
+// fast CPU cycles) before active video.  This matches real 1986 and 1987
+// GIMEs' captures of Luc Dion's GIMETORT.
+static constexpr int GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS = 6;
+
+// Palette and border color changes show this many pixels (at 640 across) later
+// than the above, from real captures of Luc Dion's GIMETORT.
+static constexpr int GIME_COLOR_CHANGE_DELAY = 2;
+
+// $FF98 and $FF99 writes within active video change the mode and resolution this
+// many pixels (at 640 across) later than the above, from real captures of ROWTEST
+// and GIMETORT.
+static constexpr int GIME_MODE_CHANGE_DELAY = 3;
+static constexpr int GIME_RESOLUTION_CHANGE_DELAY = GIME_TYPE_1987 ? 3 : 2;
+
+// HS is low for 88 pixel clocks (80 on the 1987 GIME), ending at our
+// scanline boundary.  Craig Allsop's GIME video and sync tests time PIA HS
+// edges, field sync, VBORD and the line-rate timer against this falling edge.
+static constexpr int GIME_HSYNC_LOW_PIXEL_CLOCKS = GIME_TYPE_1987 ? 80 : 88;
+
+// The GIME counts HS falling right on a CPU cycle boundary, but the PIA sees it a
+// pixel clock later, in the next cycle.  Craig Allsop's tests need the timer to
+// count HS a cycle before the PIA sees it, and real 1986 and 1987 GIMEs' captures
+// of ROWTEST, which waits for HS, need the delay on both chips.  HBORD is also
+// just after the boundary.  Luc Dion's GIMESCAN and driedamble's EDGES need that.
+static constexpr int GIME_HSYNC_DELAY_PIXEL_CLOCKS = 1;
+static constexpr int GIME_HBORD_DELAY_CLOCKS = 1;
+
+// A read of $FF92 or $FF93 misses an interrupt that came less than this long
+// before it, and leaves it for the next read.  Enabling HBORD still flags it if
+// it ended less than this long before the write.  Luc Dion's GIMESCAN shows both,
+// by how HBORD moves with the width of the dots.
+static constexpr int GIME_INTERRUPT_READ_CLOCKS = 6;
+static constexpr int GIME_HBORD_ENABLE_CLOCKS = 12;
+
+// Scanlines in a field at 60 Hz and 50 Hz, as Luc Dion measured, and those from
+// field sync falling to our first one
+static constexpr int GIME_FIELD_LINES_60HZ = 263;
+static constexpr int GIME_FIELD_LINES_50HZ = 314;
+static constexpr int GIME_FIELD_SYNC_LINES = 18;
+
+// The GIME counts 114 fast CPU cycles in a scanline, of eight pixels each.  Our
+// scanline starts at the first of these positions within that count.  The others
+// place our narrow active video and our screen in it.
+static constexpr int GIME_FIRST_POSITION = 71;
+static constexpr int GIME_POSITIONS = 114 * 8;
+static constexpr int GIME_NARROW_VIDEO_POSITION = 239;
+static constexpr int GIME_PIXEL_POSITION = 135;     // for the fetched pixels
+static constexpr int GIME_BORDER_POSITION = 132;    // for the side borders
+
+// The 1987 GIME moves to the next row at the first of these.  The 1986 GIME can
+// from the second one, as HS falls, until the picture starts.  Wide dots delay
+// HS, see dot_delay.
+static constexpr int GIME_ROW_POSITION = 16 * 8 + 4;
+static constexpr int GIME_ROW_REQUEST_POSITION = 112 * 8 + 7;
+
+// The bytes per row set the rate of fetches between these positions, and they
+// run at the full rate in the rest of the scanline.  These match real 1986 and
+// 1987 GIMEs' captures of GIMEBRD, whose picture continues across the borders.
+static constexpr int GIME_FETCH_RATE_START = GIME_TYPE_1987 ? 140 : 134;
+static constexpr int GIME_FETCH_RATE_END = 109 * 8 + 4;
+
+// the GIME's count of scanlines at the first one of ours, as refreshes use it
+static constexpr int GIME_FIRST_SCANLINE = GIME_TYPE_1987 ? 16 : 17;
+
+// VDG clocks of active video in 32- and 40-byte modes
+static constexpr int GIME_ACTIVE_VIDEO_CLOCKS = 128;
+static constexpr int GIME_WIDE_ACTIVE_VIDEO_CLOCKS = 160;
 
 #define LOG_INT_MASKING (1U <<  1)
 #define LOG_GIME        (1U <<  2)
@@ -158,6 +273,7 @@ gime_device::gime_device(const machine_config &mconfig, device_type type, const 
 	, m_write_irq(*this)
 	, m_write_firq(*this)
 	, m_read_floating_bus(*this, 0)
+	, m_write_cart_page(*this)
 	, m_maincpu(*this, finder_base::DUMMY_TAG)
 	, m_ram(*this, finder_base::DUMMY_TAG)
 	, m_cart_device(*this, finder_base::DUMMY_TAG)
@@ -204,13 +320,18 @@ void gime_device::device_start()
 
 	// initialize variables
 	memset(m_scanlines, 0, sizeof(m_scanlines));
-	m_interrupt_value = 0x00;
+	m_interrupt_value = INTERRUPT_TMR | INTERRUPT_VBORD;
 	m_irq = 0x00;
 	m_firq = 0x00;
+	m_timer_stopped = true;
+	m_timer_pending = true;
 
 	// allocate timer
 	m_gime_clock_timer = timer_alloc(FUNC(gime_device::timer_elapsed), this);
 	m_vertical_border_timer = timer_alloc(FUNC(gime_device::vertical_border_interrupt), this);
+	m_start_address_timer = timer_alloc(FUNC(gime_device::take_start_address), this);
+	m_horizontal_border_timer = timer_alloc(FUNC(gime_device::horizontal_border_interrupt), this);
+	m_cpu_clock_timer = timer_alloc(FUNC(gime_device::cpu_clock_changed), this);
 
 	// setup banks
 	assert(std::size(m_read_banks) == std::size(m_write_banks));
@@ -227,6 +348,7 @@ void gime_device::device_start()
 	m_rom = m_rom_region->base();
 	m_cart_rom = m_cart_device->get_cart_base();
 	m_cart_size = m_cart_device->get_cart_size();
+	std::fill(std::begin(m_cart_read_offsets), std::end(m_cart_read_offsets), 0);
 
 	// populate palettes
 	m_composite_phase_invert = false;
@@ -242,9 +364,22 @@ void gime_device::device_start()
 	save_item(NAME(m_interrupt_value));
 	save_item(NAME(m_irq));
 	save_item(NAME(m_firq));
-	save_item(NAME(m_timer_value));
+	save_item(NAME(m_timer_stopped));
+	save_item(NAME(m_timer_pending));
 	save_item(NAME(m_is_blinking));
-	save_item(NAME(m_palette_rotated));
+	save_item(NAME(m_blink_divider));
+	save_item(NAME(m_palette));
+	save_item(NAME(m_palette_access_count));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_start));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_change));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_end));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_index));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_previous));
+	save_item(STRUCT_MEMBER(m_palette_accesses, m_color));
+	save_item(NAME(m_resolution_change_count));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_position));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_ff98_value));
+	save_item(STRUCT_MEMBER(m_resolution_changes, m_ff99_value));
 	save_item(NAME(m_composite_phase_invert));
 	save_item(NAME(m_video_position));
 	save_item(NAME(m_scanline_pitch));
@@ -252,10 +387,30 @@ void gime_device::device_start()
 	save_item(NAME(m_row_advance_pending));
 	save_item(NAME(m_horizontal_offset));
 	save_item(NAME(m_horizontal_offset_latched));
+	save_item(NAME(m_horizontal_offset_taken));
 	save_item(NAME(m_line_in_row));
 	save_item(NAME(m_legacy_video));
-	save_item(NAME(m_palette_rotated_position));
-	save_item(NAME(m_palette_rotated_position_used));
+	save_item(NAME(m_scanlines_recorded));
+	save_item(NAME(m_interrupt_time));
+	save_item(NAME(m_late_irq));
+	save_item(NAME(m_late_firq));
+	save_item(NAME(m_previous_scanlines_recorded));
+	save_item(NAME(m_picture_open));
+	save_item(NAME(m_picture_tracker.m_open));
+	save_item(NAME(m_picture_tracker.m_starting));
+	save_item(NAME(m_picture_tracker.m_delay));
+	save_item(NAME(m_picture_tracker.m_starts));
+	save_item(NAME(m_position));
+	save_item(NAME(m_recorded_from_start));
+	save_item(NAME(m_row_step));
+	save_item(NAME(m_row_requests));
+	save_item(NAME(m_picture_start));
+	save_item(NAME(m_picture_end));
+	save_item(NAME(m_fetch_word));
+	save_item(NAME(m_scanline_position));
+	save_item(NAME(m_previous_scanline_position));
+	save_item(NAME(m_scanline_ff98));
+	save_item(NAME(m_scanline_ff99));
 
 	for (int i = 0; i < std::size(m_scanlines); i++)
 	{
@@ -268,6 +423,17 @@ void gime_device::device_start()
 		save_item(NAME(m_scanlines[i].m_mode), i);
 		save_item(NAME(m_scanlines[i].m_data), i);
 		save_item(NAME(m_scanlines[i].m_palette), i);
+		save_item(NAME(m_scanlines[i].m_palette_access_count), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_start), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_change), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_end), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_index), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_previous), i);
+		save_item(STRUCT_MEMBER(m_scanlines[i].m_palette_accesses, m_color), i);
+		save_item(NAME(m_scanlines[i].m_resolution_changed), i);
+		save_item(NAME(m_scanlines[i].m_picture_start), i);
+		save_item(NAME(m_scanlines[i].m_picture_end), i);
+		save_item(NAME(m_scanlines[i].m_pixels), i);
 	}
 }
 
@@ -365,51 +531,52 @@ void gime_device::device_reset()
 		m_mmu[i] = m_mmu[i + 8] = 56 + i;
 
 	/* initialize palette */
-	memset(m_palette_rotated, 0, sizeof(m_palette_rotated));
-	m_palette_rotated_position = 0;
-	m_palette_rotated_position_used = false;
+	memset(m_palette, 0, sizeof(m_palette));
+	m_palette_access_count = 0;
+	m_resolution_change_count = 0;
 
 	/* clear SAM state */
 	m_sam_state = 0x0000;
 
-	/* clear interrupts */
-	m_interrupt_value = 0x00;
+	/* clear interrupts; the video timing keeps running, so the border
+	   sources keep their state */
 	m_irq = 0x00;
 	m_firq = 0x00;
 	m_is_blinking = false;
-	m_vertical_border_timer->adjust(attotime::never);
+	m_blink_divider = false;
 
 	m_legacy_video = false;
 	m_scanline_pitch = 0;
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
+	m_row_step = true;
+	m_row_requests = 0;
 	m_horizontal_offset = 0;
 	m_horizontal_offset_latched = false;
+	m_horizontal_offset_taken = false;
+	m_scanline_ff98 = 0;
+	m_scanline_ff99 = 0;
 
 	m_displayed_rgb = false;
 
 	m_ff22_value = 0;
 	m_ff23_value = 0;
 
-	sam6883_friend_device_interface::update_cpu_clock();
+	// the CPU starts at the slow rate, after a fast cycle if it has to wait
+	// for a slow one to start
+	if (slow_cycle_can_start())
+		update_cpu_clock();
+	else
+	{
+		m_sam_state |= SAM_STATE_R1;
+		update_cpu_clock();
+		m_sam_state &= ~SAM_STATE_R1;
+		m_cpu_clock_timer->adjust(clocks_to_attotime(GIME_ONE_FAST_CYCLE_CLOCKS));
+	}
 	update_memory();
 	reset_timer();
 }
 
-
-
-//-------------------------------------------------
-//  device_pre_save - device-specific pre save
-//-------------------------------------------------
-
-void gime_device::device_pre_save()
-{
-	super::device_pre_save();
-
-	// copy to palette rotation position zero
-	for (offs_t i = 0; i < 16; i++)
-		m_palette_rotated[0][i] = m_palette_rotated[m_palette_rotated_position][i];
-}
 
 
 //-------------------------------------------------
@@ -422,10 +589,6 @@ void gime_device::device_post_load()
 	update_cart_rom();
 	update_memory();
 	update_cpu_clock();
-
-	// we update to position zero
-	m_palette_rotated_position = 0;
-	m_palette_rotated_position_used = false;
 }
 
 
@@ -449,8 +612,20 @@ ioport_constructor gime_device::device_input_ports() const
 //  point, would flag an interrupt.  At this point, the timer starts back up
 //  again.
 //
-//  I am deducing that the timer interrupt line was asserted if the timer was
-//  zero and unasserted if the timer was non-zero.
+//  Writing $FF94 loads the timer, which then counts down and flags an
+//  interrupt when it passes zero, on the value plus one'th tick.  Changing
+//  TINS only changes what it counts.
+//  The 1986 GIME spends one more tick reloading, so after that the interrupt
+//  comes every value plus two ticks; the 1987 GIME every value plus one.  The
+//  slow timer ticks when HS falls; the fast timer ticks every eight master
+//  clocks.  Craig Allsop's GIME video and sync tests (group 3) check all of
+//  this to the CPU cycle.
+//
+//  If the registers hold zero when the timer expires, it stops and holds its
+//  output active, so an interrupt enabled after that is flagged at once.
+//  Writing zero to a running timer makes it expire on the next tick.  A
+//  stopped timer loads a new value on the next tick, even if only $FF95 was
+//  written.  Luc Dion measured this on both GIMEs; his GIMESCAN checks it.
 //
 //  Most CoCo 3 docs, including the specs that Tandy released, say that the
 //  high speed timer is 70ns (half of the speed of the main clock crystal).
@@ -501,15 +676,57 @@ const char *gime_device::timer_type_string()
 
 TIMER_CALLBACK_MEMBER(gime_device::timer_elapsed)
 {
-	/* reset the timer; give her another run! */
-	reset_timer();
+	const uint16_t value = timer_value();
 
-	/* change the blinking value - note that we don't have to use update_value() */
-	m_is_blinking = !m_is_blinking;
+	if (m_timer_pending)
+	{
+		// this tick loads the counter instead of counting
+		if (value != 0)
+		{
+			m_timer_pending = false;
+			m_timer_stopped = false;
+			set_interrupt_value(INTERRUPT_TMR, false);
+			schedule_timer(value + 1);
+		}
+		else if (!m_timer_stopped)
+		{
+			expire_timer(true);
+		}
+	}
+	else if (value == 0)
+	{
+		expire_timer(true);
+	}
+	else
+	{
+		// the counter reloads from the timer registers and keeps going; the
+		// 1986 GIME takes one extra tick to reload
+		expire_timer(false);
+		m_timer_pending = !GIME_TYPE_1987;
+		schedule_timer(GIME_TYPE_1987 ? (value + 1) : 1);
+	}
+}
 
-	/* twiddle the timer interrupt */
+
+
+//-------------------------------------------------
+//  expire_timer
+//-------------------------------------------------
+
+void gime_device::expire_timer(bool stop)
+{
+	/* change the blinking value on every second expiry - note that we don't have to use update_value() */
+	m_blink_divider = !m_blink_divider;
+	if (!m_blink_divider)
+		m_is_blinking = !m_is_blinking;
+
+	/* twiddle the timer interrupt, leaving it active if the timer stops */
 	set_interrupt_value(INTERRUPT_TMR, true);
-	set_interrupt_value(INTERRUPT_TMR, false);
+	if (!stop)
+		set_interrupt_value(INTERRUPT_TMR, false);
+
+	m_timer_stopped = stop;
+	m_timer_pending = stop;
 }
 
 
@@ -521,33 +738,87 @@ TIMER_CALLBACK_MEMBER(gime_device::timer_elapsed)
 void gime_device::reset_timer()
 {
 	/* value is from 0-4095 */
-	m_timer_value = ((m_gime_registers[0x04] & 0x0f) << 8) | m_gime_registers[0x05];
+	const uint16_t value = timer_value();
 
-	/* depending on the GIME type, canonicalize the value */
-	if (m_timer_value > 0)
+	if (value == 0)
 	{
-		if (GIME_TYPE_1987)
-			m_timer_value += 1; /* the 1987 GIME reset to the value plus one */
-		else
-			m_timer_value += 2; /* the 1986 GIME reset to the value plus two */
-
-		if (timer_type() == GIME_TIMER_63USEC)
+		if (!m_timer_stopped)
 		{
-			// master clock divided by 8, divided by 228, divided by 2
-			m_gime_clock_timer->adjust(attotime::from_hz(clock()) * 3648 * m_timer_value / 2);
+			// the slow timer of the 1987 GIME stops at once if the CPU is
+			// slow or HS is low; otherwise the next tick stops the timer
+			const bool fast_cpu = m_sam_state & SAM_STATE_R1;
+			if (GIME_TYPE_1987 && timer_type() == GIME_TIMER_63USEC && (!fast_cpu || !hs_r()))
+			{
+				m_gime_clock_timer->adjust(attotime::never);
+				expire_timer(true);
+			}
+			else
+			{
+				schedule_timer(1, true);
+			}
 		}
-		else
-		{
-			// master clock divided by 8, divided by 2
-			m_gime_clock_timer->adjust(attotime::from_hz(clock()) * 16 * m_timer_value / 2);
-		}
+	}
+	else if (!GIME_TYPE_1987 && m_timer_pending)
+	{
+		// the 1986 GIME still loads the counter on the next tick
+		schedule_timer(1, true);
 	}
 	else
 	{
-		m_gime_clock_timer->adjust(attotime::never);
+		m_timer_pending = false;
+		m_timer_stopped = false;
+		set_interrupt_value(INTERRUPT_TMR, false);
+		schedule_timer(value + 1, true);
 	}
 
-	LOGTIMER("%s: reset_timer(): timer_type=%s value=%d\n", describe_context(), timer_type_string(), m_timer_value);
+	LOGTIMER("%s: reset_timer(): timer_type=%s value=%d\n", describe_context(), timer_type_string(), value);
+}
+
+
+
+//-------------------------------------------------
+//  schedule_timer - fire the timer interrupt on
+//  the given timer tick after now
+//-------------------------------------------------
+
+void gime_device::schedule_timer(int ticks, bool count_now)
+{
+	if (timer_type() == GIME_TIMER_279NSEC)
+	{
+		// fast ticks come every eight master clocks
+		m_gime_clock_timer->adjust(clocks_to_attotime(ticks * 8));
+	}
+	else
+	{
+		// slow ticks come once a scanline, when HS falls
+		const int period = 228 * 8;
+		const int phase = period - GIME_HSYNC_LOW_PIXEL_CLOCKS * 2 + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
+
+		// the first tick is the next HS fall after now, or one right now if
+		// the CPU has just started the timer
+		int first = (phase - clocks_since_scanline_start()) % period;
+		if (first < 0 || (first == 0 && !count_now))
+			first += period;
+
+		m_gime_clock_timer->adjust(clocks_to_attotime(first + (ticks - 1) * period));
+	}
+}
+
+
+
+//-------------------------------------------------
+//  change_timer_clock - TINS has changed
+//-------------------------------------------------
+
+void gime_device::change_timer_clock()
+{
+	if (m_gime_clock_timer->expire().is_never())
+		return;
+
+	// how many ticks of the other clock were left?
+	const int period = (timer_type() == GIME_TIMER_279NSEC) ? 228 * 8 : 8;
+	const int clocks = int(attotime_to_clocks(m_gime_clock_timer->remaining() + clocks_to_attotime(1) / 2));
+	schedule_timer(std::max((clocks + period - 1) / period, 1));
 }
 
 
@@ -577,6 +848,8 @@ inline void gime_device::update_memory()
 void gime_device::update_memory(int bank)
 {
 	// choose bank
+	int const bank_index = bank;
+	bool cart_selected = false;
 	assert((bank >= 0) && (bank < std::size(m_read_banks)) && (bank < std::size(m_write_banks)));
 	memory_bank *read_bank = m_read_banks[bank];
 	memory_bank *write_bank = m_write_banks[bank];
@@ -631,6 +904,8 @@ void gime_device::update_memory(int bank)
 			if (m_cart_rom)
 			{
 				// perform the look up (ROM page is pinned to MMU slot)
+				m_cart_read_offsets[bank_index] = (((bank & 3) ^ 2) * 0x2000) % m_cart_size + offset;
+				cart_selected = m_cart_device->cts_read_is_dynamic();
 				memory = &m_cart_rom[(((bank & 3) ^ 2) * 0x2000) % m_cart_size];
 			}
 			else
@@ -651,6 +926,10 @@ void gime_device::update_memory(int bank)
 		is_read_only = false;
 	}
 
+	// Dynamic cartridges (e.g. flash status and read-triggered programming)
+	// need CTS cycles only in pages that currently select cartridge ROM.
+	m_write_cart_page(bank_index, cart_selected ? 1 : 0);
+
 	// set the banks
 	if (memory)
 	{
@@ -662,6 +941,18 @@ void gime_device::update_memory(int bank)
 		read_bank->set_base(m_dummy_bank);
 		write_bank->set_base(m_dummy_bank);
 	}
+}
+
+
+
+//-------------------------------------------------
+//  cart_page_r - cartridge ROM read for a page
+//  mapped to a dynamic cartridge
+//-------------------------------------------------
+
+u8 gime_device::cart_page_r(int page, offs_t offset)
+{
+	return m_cart_device->cts_read(m_cart_read_offsets[page] + offset);
 }
 
 
@@ -754,13 +1045,19 @@ inline uint8_t gime_device::read_gime_register(offs_t offset)
 	switch(offset)
 	{
 		case 2: // $FF92 - read pending IRQs
-			result = m_irq;
-			change_gime_irq(0x00);
+			{
+				const uint8_t late = late_interrupts() & m_late_irq;
+				result = m_irq & ~late;
+				change_gime_irq(late);
+			}
 			break;
 
 		case 3: // $FF93 - read pending FIRQs
-			result = m_firq;
-			change_gime_firq(0x00);
+			{
+				const uint8_t late = late_interrupts() & m_late_firq;
+				result = m_firq & ~late;
+				change_gime_firq(late);
+			}
 			break;
 
 #ifdef NOPE_NOT_READABLE
@@ -804,7 +1101,9 @@ inline uint8_t gime_device::read_palette_register(offs_t offset)
 	//  POKE&HFFB1,0:PRINTPEEK(&HFFB1)      returns 64
 	//
 	// This is because of the floating bus
-	return m_palette_rotated[m_palette_rotated_position][offset & 0x0f] | (read_floating_bus() & 0xc0);
+	const uint8_t color = m_palette[offset & 0x0f];
+	add_palette_access(offset & 0x0f, color, color);
+	return color | (read_floating_bus() & 0xc0);
 }
 
 
@@ -864,11 +1163,14 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 	uint8_t xorval = m_gime_registers[offset] ^ data;
 	if (offset == 0x0a && (xorval & 0x3f) && !m_legacy_video)
 		video_flush();
-	if (((offset == 0x08 && (xorval & 0x80)) || (offset == 0x09 && (xorval & 0x1f))
-		|| (offset == 0x0f && xorval)) && !m_legacy_video)
+	if ((offset == 0x08 || offset == 0x09 || offset == 0x0f) && xorval)
+		advance_picture(scanline_position((offset == 0x08) ? GIME_MODE_CHANGE_DELAY : GIME_RESOLUTION_CHANGE_DELAY));
+	if (((offset == 0x08 && (xorval & 0x87)) || (offset == 0x09 && (xorval & 0x1f))
+		|| (offset == 0x0f && xorval)) && (!m_legacy_video || (offset == 0x09 && (xorval & 0x10))))
 	{
-		// Flush before mode or offset changes. LPR-only writes must apply
-		// before the pending row advance is consumed.
+		// Flush before mode, row height or offset changes.  A write before the
+		// active area leaves the pending row advance alone, so the new height
+		// applies to it; a later write only affects the next line.
 		video_flush();
 	}
 	m_gime_registers[offset] = data;
@@ -920,9 +1222,9 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			if (xorval & 0x01)
 				update_memory();
 
-			// Reset the timer with the _original_ value.  (This is correct!)
+			// The timer keeps its count
 			if (xorval & 0x20)
-				reset_timer();
+				change_timer_clock();
 			break;
 
 		case 0x02:
@@ -944,19 +1246,15 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				(data & 0x02) ? "EI1 " : "",
 				(data & 0x01) ? "EI0 " : "");
 
-			// While normally interrupts are acknowledged by reading from this
-			// register and not writing to it, the act of disabling these interrupts
-			// has the exact same effect
+			// Interrupts are acknowledged by reading this register.  Writing
+			// it leaves pending interrupts alone, even ones being disabled;
+			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Kudos to Glen Hewlett for identifying this problem
-			change_gime_irq(m_irq & data);
-
-			// special case timer reset value of zero
-			if (m_timer_value == 0 && (xorval & INTERRUPT_TMR ))
-			{
-				set_interrupt_value(INTERRUPT_TMR, true);
-				set_interrupt_value(INTERRUPT_TMR, false);
-			}
+			// A flag is set when its source and its enable bit both become
+			// active, so enabling an interrupt whose source is already active
+			// flags it straight away.  Luc Dion's GIMETST1 relies on this to
+			// take a VBORD FIRQ in the border.
+			change_gime_irq(m_irq | (active_interrupt_sources() & xorval & data));
 			break;
 
 		case 0x03:
@@ -978,20 +1276,15 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				(data & 0x02) ? "EI1 " : "",
 				(data & 0x01) ? "EI0 " : "");
 
-			// While normally interrupts are acknowledged by reading from this
-			// register and not writing to it, the act of disabling these interrupts
-			// has the exact same effect
+			// Interrupts are acknowledged by reading this register.  Writing
+			// it leaves pending interrupts alone, even ones being disabled;
+			// Craig Allsop's GIME tests 3.8 and 3.9 read them back afterwards.
 			//
-			// Kudos to Glen Hewlett for identifying this problem
-			change_gime_firq(m_firq & data);
-
-			// Special case timer reset value of zero
-			if (m_timer_value == 0 && (xorval & INTERRUPT_TMR))
-			{
-				set_interrupt_value(INTERRUPT_TMR, true);
-				set_interrupt_value(INTERRUPT_TMR, false);
-			}
-
+			// A flag is set when its source and its enable bit both become
+			// active, so enabling an interrupt whose source is already active
+			// flags it straight away.  Luc Dion's GIMETST1 relies on this to
+			// take a VBORD FIRQ in the border.
+			change_gime_firq(m_firq | (active_interrupt_sources() & xorval & data));
 			break;
 
 		case 0x04:
@@ -1004,6 +1297,11 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 		case 0x05:
 			//  $FF95 Timer register LSB
 			//        Bits 0-7 Low order eight bits of the timer
+			//
+			// This does not restart a running timer, but a stopped one
+			// loads the new value on the next tick
+			if (m_timer_stopped)
+				schedule_timer(1, true);
 			break;
 
 		case 0x08:
@@ -1019,6 +1317,17 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 				// on phase invert re-load the alternate composite palette
 				m_composite_phase_invert = (data & 0x20);
 				update_composite_palette();
+			}
+			if (xorval & 0x80)
+			{
+				change_row_requests(m_gime_registers[0x09]);
+				add_resolution_change(GIME_MODE_CHANGE_DELAY);
+				change_horizontal_edges(data ^ xorval, m_gime_registers[0x09]);
+			}
+			if (xorval & 0x08)
+			{
+				update_field_length();
+				update_geometry();
 			}
 
 			break;
@@ -1039,6 +1348,12 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//        Bits 0-1 CRES Color Resolution
 			if (xorval & 0x60)
 				update_geometry();
+			if (xorval & 0x1f)
+			{
+				change_row_requests(data ^ xorval);
+				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
+				change_horizontal_edges(m_gime_registers[0x08], data ^ xorval);
+			}
 			break;
 
 		case 0x0a:
@@ -1083,6 +1398,14 @@ inline void gime_device::write_gime_register(offs_t offset, uint8_t data)
 			//  Note that the FF9F offset is shifted by one bit (e.g. - $FF9F=$03 will
 			//  be a six byte offset).  Also note that scanlines wrap at 256 byte boundaries
 			//  without regard to bit 7.
+			//
+			//  On the 1986 GIME, changing bit 7 within a row can also move the row
+			//  address on.  The status panel of Cloud Kingdoms depends on this.
+			if (xorval & 0x80)
+			{
+				change_row_requests(m_gime_registers[0x09]);
+				add_resolution_change(GIME_RESOLUTION_CHANGE_DELAY);
+			}
 			break;
 	}
 }
@@ -1121,29 +1444,74 @@ inline void gime_device::write_palette_register(offs_t offset, uint8_t data)
 
 	LOGPALETTE("%s: CoCo3 Palette: $%04x <== $%02x\n", describe_context(), offset + 0xffB0, data);
 
-	/* has this entry changed? */
-	if (m_palette_rotated[m_palette_rotated_position][offset] != data)
-	{
-		// Capture elapsed pixels before changing the palette they use.
+	// capture the video data fetched so far
+	if (m_palette[offset] != data)
 		video_flush();
 
-		/* do we need to rotate the palette? */
-		if (m_palette_rotated_position_used)
-		{
-			/* identify the new position */
-			uint16_t new_palette_rotated_position = (m_palette_rotated_position + 1) % std::size(m_palette_rotated);
+	add_palette_access(offset, m_palette[offset], data);
+	m_palette[offset] = data;
+}
 
-			/* copy the palette */
-			for (int i = 0; i < std::size(m_palette_rotated[0]); i++)
-				m_palette_rotated[new_palette_rotated_position][i] = m_palette_rotated[m_palette_rotated_position][i];
 
-			/* and advance */
-			m_palette_rotated_position = new_palette_rotated_position;
-			m_palette_rotated_position_used = false;
-		}
 
-		/* record the change */;
-		m_palette_rotated[m_palette_rotated_position][offset] = data;
+//-------------------------------------------------
+//  add_palette_access - note where on the current
+//  scanline the CPU accesses a palette register
+//-------------------------------------------------
+
+void gime_device::add_palette_access(uint8_t index, uint8_t previous, uint8_t color)
+{
+	if (machine().side_effects_disabled() || m_palette_access_count >= MAX_PALETTE_ACCESSES)
+		return;
+
+	// The CPU takes over the palette's address lines for the access, so the
+	// picture shows the register's color instead of its own.  This lasts for
+	// a CPU cycle on the 1986 GIME, and 3/4 of one on the 1987 GIME.  At the
+	// fast rate, GIMETORT gives its position.  At the slow rate only its
+	// length is known, so it is assumed to end as late after the cycle.
+	const int cycle = (m_sam_state & SAM_STATE_R1) ? 8 : 16;
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK;
+	const int position = clocks_since_scanline_start() / 2 - active_clock * 4 + NARROW_BORDER;
+
+	palette_access &access = m_palette_accesses[m_palette_access_count++];
+	access.m_start = position + 8 - cycle;
+	access.m_change = position + GIME_COLOR_CHANGE_DELAY;
+	access.m_end = access.m_start + (GIME_TYPE_1987 ? cycle * 3 / 4 : cycle);
+	access.m_index = index;
+	access.m_previous = previous;
+	access.m_color = color;
+}
+
+
+
+//-------------------------------------------------
+//  record_palette - record the palette at the
+//  start of a completed scanline, and the accesses
+//  made to it since
+//-------------------------------------------------
+
+void gime_device::record_palette(uint16_t physical_scanline)
+{
+	scanline_record &scanline = m_scanlines[physical_scanline];
+
+	// undo this scanline's writes to find the palette it started with
+	uint8_t colors[16];
+	std::copy_n(m_palette, 16, colors);
+	for (int i = m_palette_access_count - 1; i >= 0; i--)
+		colors[m_palette_accesses[i].m_index] = m_palette_accesses[i].m_previous;
+
+	for (int i = 0; i < 16; i++)
+		update_value(&scanline.m_palette[i], colors[i]);
+	update_value(&scanline.m_palette_access_count, m_palette_access_count);
+	for (int i = 0; i < m_palette_access_count; i++)
+	{
+		const palette_access &access = m_palette_accesses[i];
+		update_value(&scanline.m_palette_accesses[i].m_start, access.m_start);
+		update_value(&scanline.m_palette_accesses[i].m_change, access.m_change);
+		update_value(&scanline.m_palette_accesses[i].m_end, access.m_end);
+		update_value(&scanline.m_palette_accesses[i].m_index, access.m_index);
+		update_value(&scanline.m_palette_accesses[i].m_previous, access.m_previous);
+		update_value(&scanline.m_palette_accesses[i].m_color, access.m_color);
 	}
 }
 
@@ -1155,6 +1523,10 @@ inline void gime_device::write_palette_register(offs_t offset, uint8_t data)
 
 inline void gime_device::write_sam_register(offs_t offset)
 {
+	// The GIME has no address dependent rate, and ignores $FFD6-$FFD7
+	if ((offset >> 1) == 11)
+		return;
+
 	/* change the SAM state */
 	uint16_t xorval = alter_sam_state(offset);
 
@@ -1162,8 +1534,22 @@ inline void gime_device::write_sam_register(offs_t offset)
 	if (xorval & SAM_STATE_TY)
 		update_memory();
 
-	if (xorval & (SAM_STATE_R1|SAM_STATE_R0))
-		update_cpu_clock();
+	// Changing the clock in the middle of a time slice would also change the
+	// length of the cycles already run in it, putting the CPU out of step
+	// with the video timing, so end the slice first.
+	if (xorval & SAM_STATE_R1)
+	{
+		// The cycle that writes here already runs at the new rate, but has
+		// been counted at the old one.  A slow cycle takes one more fast
+		// cycle, and another if it had to wait to start.  A fast one takes
+		// one less, which cpu_clock_changed makes up.  This matches real
+		// 1986 and 1987 GIMEs' captures of Luc Dion's GIMETORT.
+		const bool speed_up = m_sam_state & SAM_STATE_R1;
+		if (!speed_up)
+			m_cpu->adjust_icount(slow_cycle_can_start() ? -2 : -1);
+
+		m_cpu_clock_timer->adjust(attotime::zero, speed_up ? 1 : 0);
+	}
 
 	if (xorval & (SAM_STATE_F6|SAM_STATE_F5|SAM_STATE_F4|SAM_STATE_F3|SAM_STATE_F2|SAM_STATE_F1|SAM_STATE_F0))
 	{
@@ -1200,13 +1586,31 @@ inline void gime_device::write_sam_register(offs_t offset)
 			(m_sam_state & (SAM_STATE_M0|SAM_STATE_M1)) >> 9);
 	}
 
-	if (xorval & (SAM_STATE_R0|SAM_STATE_R1))
+	if (xorval & SAM_STATE_R1)
 	{
-		LOGRBITS("%s: SAM R Bits: $%02x\n",
+		LOGRBITS("%s: SAM R1 Bit: $%02x\n",
 			describe_context(),
-			(m_sam_state & (SAM_STATE_R0|SAM_STATE_R1)) >> 11);
+			(m_sam_state & SAM_STATE_R1) >> 12);
 	}
 }
+
+
+//-------------------------------------------------
+//  cpu_clock_changed
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::cpu_clock_changed)
+{
+	if (param)
+	{
+		// make up a fast cycle, by running two in the time of one
+		m_cpu->owner()->set_unscaled_clock(clock() / sam6883_friend_device_interface::m_divider);
+		m_cpu_clock_timer->adjust(clocks_to_attotime(GIME_ONE_FAST_CYCLE_CLOCKS));
+	}
+	else
+		update_cpu_clock();
+}
+
 
 
 //-------------------------------------------------
@@ -1215,13 +1619,23 @@ inline void gime_device::write_sam_register(offs_t offset)
 
 void gime_device::interrupt_rising_edge(uint8_t interrupt)
 {
+	if (!late_interrupts())
+		m_late_irq = m_late_firq = 0;
+	m_interrupt_time = machine().time();
+
 	// evaluate IRQ
 	if (m_gime_registers[0x02] & interrupt)
+	{
+		m_late_irq |= interrupt & ~m_irq;
 		change_gime_irq(m_irq | interrupt);
+	}
 
 	// evaluate FIRQ
 	if (m_gime_registers[0x03] & interrupt)
+	{
+		m_late_firq |= interrupt & ~m_firq;
 		change_gime_firq(m_firq | interrupt);
+	}
 }
 
 
@@ -1314,12 +1728,23 @@ void gime_device::new_frame()
 	/* latch in legacy video value */
 	bool legacy_video_changed = update_value(&m_legacy_video, m_gime_registers[0] & 0x80 ? true : false);
 
-	/* latch in the video position */
-	m_video_position = get_video_base();
 	m_scanline_pitch = 0;
 	m_scanline_lines_per_row = 1;
 	m_row_advance_pending = false;
+	m_row_step = true;
+	m_row_requests = 0;
 	m_horizontal_offset_latched = false;
+	m_horizontal_offset_taken = false;
+
+	// a frame can be shorter than the one before, see end_scanline
+	for (int y = m_scanlines_recorded; y < m_previous_scanlines_recorded; y++)
+	{
+		for (int x = 0; x < SCREEN_WIDTH; x++)
+			update_value(&m_scanlines[y].m_border[x], uint8_t(0));
+		update_value(&m_scanlines[y].m_line_in_row, uint8_t(~0));
+	}
+	m_previous_scanlines_recorded = m_scanlines_recorded;
+	m_scanlines_recorded = 0;
 
 	/* latch in the vertical scroll position */
 	m_line_in_row = m_gime_registers[0x00] & 0x80 ? 0 : m_gime_registers[0x0c] & 0x0f;
@@ -1327,8 +1752,17 @@ void gime_device::new_frame()
 		m_line_in_row = 0;
 
 	/* update the geometry, as appropriate */
+	update_field_length();
 	if (legacy_video_changed)
 		update_geometry();
+
+	// fit the screen to the field
+	if (!m_pal && screen().height() != GIME_FIELD_LINES_60HZ + m_extra_scanlines)
+	{
+		const int lines = GIME_FIELD_LINES_60HZ + m_extra_scanlines;
+		screen().configure(912, lines, rectangle(0, SCREEN_WIDTH - 1, 1, 239 + m_extra_scanlines), clocks_to_attotime(lines * 228 * 8));
+		set_video_changed();
+	}
 }
 
 
@@ -1344,10 +1778,335 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 	if (param)
 	{
 		m_row_advance_pending = (m_scanline_pitch != 0);
+		if (m_row_advance_pending && !m_legacy_video)
+			m_line_in_row = (m_line_in_row + 1) & 0x0f;
 		m_horizontal_offset_latched = false;
+		m_horizontal_offset_taken = false;
+		m_palette_access_count = 0;
+		m_resolution_change_count = 0;
+		m_picture_open = m_picture_tracker.m_open;
+		m_picture_tracker = picture_tracker(m_picture_open);
+		m_picture_start = m_picture_open ? 0 : SCREEN_WIDTH;
+		m_picture_end = SCREEN_WIDTH;
+		m_previous_scanline_position = m_scanline_position;
+		m_position = GIME_FIRST_POSITION;
+		m_scanline_ff98 = m_gime_registers[0x08];
+		m_scanline_ff99 = m_gime_registers[0x09];
 	}
 
-	set_interrupt_value(INTERRUPT_HBORD, (bool)param);
+	// HBORD starts at the end of the active area
+	if (param)
+	{
+		const auto [start, end] = horizontal_active_area();
+		m_horizontal_border_timer->adjust(clocks_to_attotime(end));
+		adjust_horizontal_sync_off(horizontal_sync_off_time());
+	}
+}
+
+
+
+//-------------------------------------------------
+//  change_horizontal_edges - a new width moves the
+//  end of the picture, or misses it.  A new dot
+//  width moves HBORD and HS falling, see dot_delay.
+//-------------------------------------------------
+
+void gime_device::change_horizontal_edges(uint8_t old_ff98, uint8_t old_ff99)
+{
+	const int old_delay = edge_delay(old_ff98, old_ff99);
+	const int delay = edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
+	const bool width_changed = !m_legacy_video && ((old_ff99 ^ m_gime_registers[0x09]) & 0x04);
+	if (!width_changed && delay == old_delay)
+		return;
+
+	const int clocks = clocks_since_scanline_start();
+	const int end = horizontal_active_area().second;
+	const int moved = !width_changed ? 0 : (old_ff99 & 0x04) ? -128 : 128;
+	if (clocks < end - delay - moved + old_delay)
+	{
+		if (!width_changed || clocks < end)
+			m_horizontal_border_timer->adjust(clocks_to_attotime(std::max(end - clocks, 0)));
+		else
+			m_horizontal_border_timer->reset();
+	}
+
+	if (delay != old_delay)
+	{
+		if (hs_r())
+		{
+			const attotime off = horizontal_sync_off_time(), now = clocks_to_attotime(clocks);
+			adjust_horizontal_sync_off(off > now ? off - now : attotime::zero);
+		}
+
+		// the slow timer counts HS falling
+		if (timer_type() == GIME_TIMER_63USEC && !m_gime_clock_timer->expire().is_never())
+		{
+			const attotime moved_by = clocks_to_attotime(std::abs(delay - old_delay));
+			const attotime remaining = m_gime_clock_timer->remaining();
+			m_gime_clock_timer->adjust(delay > old_delay ? remaining + moved_by : remaining > moved_by ? remaining - moved_by : attotime::zero);
+		}
+	}
+}
+
+
+
+//-------------------------------------------------
+//  picture_tracker::step - advance to a position
+//  in the GIME's count of the scanline.  Returns
+//  whether the picture is about to start.
+//
+//  In the side borders, the picture starts at one
+//  count for each width, or 32 cycles after it.  It
+//  then ends at one count only, so a program that
+//  changes the width in time to miss that keeps
+//  the picture open through the side borders.
+//  John Kowalski (Sock Master) found this trick.
+//  The counts are from GIME Twins and gime-die (see
+//  CREDITS above), and match real 1986 and 1987
+//  GIMEs' captures of Luc Dion's GIMEBRD and
+//  GIMEOVR.
+//-------------------------------------------------
+
+bool gime_device::picture_tracker::step(int position, bool wide)
+{
+	const int cycle = position / 8;
+	const int phase = position & 7;
+	const bool start = !m_open && (cycle & 0x5f) == (wide ? 19 : 27);
+
+	// The 1986 GIME counts a start that a change of width then cuts short.
+	// The picture needs the start to last until the next cycle, or on the
+	// 1987 GIME, to be there in the middle of the cycle.
+	if (GIME_TYPE_1987 ? (phase == 4) : (phase == 0))
+		m_delay = (m_delay << 1) | ((GIME_TYPE_1987 ? start : m_starting) ? 1 : 0);
+	if (start && !m_starting)
+		m_starts++;
+	m_starting = start;
+
+	if (position % 8 == 4)
+	{
+		if (BIT(m_delay, GIME_TYPE_1987 ? 2 : 1))
+			m_open = true;
+		if (cycle == (wide ? 101 : 93))
+			m_open = false;
+	}
+	return start || (phase == 0 && BIT(m_delay, 0));
+}
+
+
+
+//-------------------------------------------------
+//  end_scanline - returns how far to advance the
+//  count of scanlines
+//
+//  The 1986 GIME counts scanlines by the starts of
+//  the picture, so a scanline without one makes the
+//  frame longer, and one with two makes it shorter.
+//  Luc Dion's GIMEOVR reports this from a real 1986
+//  GIME, and that it does not happen on a 1987.
+//-------------------------------------------------
+
+int gime_device::end_scanline()
+{
+	if (m_legacy_video)
+	{
+		m_picture_tracker = picture_tracker();
+		return 1;
+	}
+
+	// this scanline was counted as if it had one start, unless it was open
+	advance_picture(GIME_FIRST_POSITION + GIME_POSITIONS);
+	return GIME_TYPE_1987 ? 1 : ((m_picture_tracker.m_open ? 0 : 1) + m_picture_tracker.m_starts - (m_picture_open ? 0 : 1));
+}
+
+
+
+//-------------------------------------------------
+//  scanline_position - where we are in the GIME's
+//  count of the scanline
+//-------------------------------------------------
+
+int gime_device::scanline_position(int delay) const
+{
+	return clocks_since_scanline_start() / 2 - GIME_ACTIVE_VIDEO_CLOCK * 4 + GIME_NARROW_VIDEO_POSITION + delay;
+}
+
+
+
+//-------------------------------------------------
+//  advance_picture - follow the starts and ends of
+//  the picture, and the row address, up to a
+//  position in the scanline
+//-------------------------------------------------
+
+void gime_device::advance_picture(int position)
+{
+	if (m_legacy_video)
+		return;
+
+	const bool wide = m_gime_registers[0x09] & 0x04;
+	position = std::min(position, GIME_FIRST_POSITION + GIME_POSITIONS);
+	if (position <= m_position)
+		return;
+
+	for ( ; m_position < position; m_position++)
+	{
+		// nothing happens in the other cycles
+		const int cycle = m_position / 8;
+		if (!((cycle >= 16 && cycle <= 21) || (cycle >= 27 && cycle <= 29) || (cycle >= 51 && cycle <= 53)
+			|| (cycle >= 59 && cycle <= 61) || cycle == 93 || cycle == 101 || (cycle >= 112 && cycle <= 114)))
+		{
+			m_position |= 7;
+			continue;
+		}
+
+		const bool was_open = m_picture_tracker.m_open;
+		const int starts = m_picture_tracker.m_starts;
+		m_picture_tracker.step(m_position, wide);
+		if (m_picture_tracker.m_open != was_open)
+			(was_open ? m_picture_end : m_picture_start) = std::clamp(m_position - GIME_BORDER_POSITION, 0, int(SCREEN_WIDTH));
+		if (m_picture_tracker.m_open && !was_open)
+			m_scanline_position = m_video_position;
+
+		if (GIME_TYPE_1987 ? (m_position == GIME_ROW_POSITION) : (m_picture_tracker.m_starts != starts))
+			start_row();
+		if (!GIME_TYPE_1987 && m_position == GIME_ROW_REQUEST_POSITION + dot_delay(m_gime_registers[0x08], m_gime_registers[0x09]))
+		{
+			m_row_step = false;
+			settle_row_address(row_requests(m_gime_registers[0x09]));
+		}
+	}
+	m_position = position;
+}
+
+
+
+//-------------------------------------------------
+//  horizontal_active_area - start and end of the
+//  active area as HBORD sees it, in master clocks
+//  from the scanline boundary
+//-------------------------------------------------
+
+std::pair<int, int> gime_device::horizontal_active_area() const
+{
+	// Luc Dion measured HBORD starting 95 CPU cycles after HS falls on the
+	// 1986 GIME, or 8 later in 40-column modes, and lasting until the active
+	// area of the next line, on border lines too.  Unlike the picture, it
+	// does not move between legacy and native video.
+	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
+	const int start = GIME_HBORD_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
+	const int length = wide ? GIME_WIDE_ACTIVE_VIDEO_CLOCKS : GIME_ACTIVE_VIDEO_CLOCKS;
+	const int delay = GIME_HBORD_DELAY_CLOCKS + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]);
+	return std::make_pair(start * 8 + delay, (start + length) * 8 + delay);
+}
+
+
+
+//-------------------------------------------------
+//  clocks_since_scanline_start - rounded to the
+//  nearest master clock
+//-------------------------------------------------
+
+int gime_device::clocks_since_scanline_start() const
+{
+	const attotime since = machine().time() - scanline_start_time();
+	return int(attotime_to_clocks(since + clocks_to_attotime(1) / 2));
+}
+
+
+
+//-------------------------------------------------
+//  slow_cycle_can_start - slow CPU cycles start
+//  on every second fast cycle, always the same
+//  ones in each scanline.  Luc Dion's GIMESCAN
+//  tells them apart, by when a read of the PIA
+//  loses field sync.
+//-------------------------------------------------
+
+bool gime_device::slow_cycle_can_start() const
+{
+	return (clocks_since_scanline_start() / GIME_FAST_CYCLE_CLOCKS) & 1;
+}
+
+
+
+//-------------------------------------------------
+//  late_interrupts - whether the last interrupts
+//  came too late for a read now, as a mask
+//-------------------------------------------------
+
+uint8_t gime_device::late_interrupts() const
+{
+	return (machine().time() - m_interrupt_time < clocks_to_attotime(GIME_INTERRUPT_READ_CLOCKS)) ? 0xff : 0x00;
+}
+
+
+
+//-------------------------------------------------
+//  active_interrupt_sources
+//-------------------------------------------------
+
+uint8_t gime_device::active_interrupt_sources() const
+{
+	// HBORD changes twice a line, so rather than being tracked it is worked
+	// out here
+	const auto [start, end] = horizontal_active_area();
+	const int clocks = clocks_since_scanline_start();
+	const bool hbord = clocks - GIME_HBORD_ENABLE_CLOCKS < start || clocks >= end;
+	return m_interrupt_value | (hbord ? INTERRUPT_HBORD : 0);
+}
+
+
+
+//-------------------------------------------------
+//  horizontal_border_interrupt
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::horizontal_border_interrupt)
+{
+	set_interrupt_value(INTERRUPT_HBORD, true);
+	set_interrupt_value(INTERRUPT_HBORD, false);
+}
+
+
+
+//-------------------------------------------------
+//  enter_body
+//-------------------------------------------------
+
+void gime_device::enter_body()
+{
+	// VBORD is active outside the active area
+	m_vertical_border_timer->adjust(field_sync_delay(), 0);
+}
+
+
+
+//-------------------------------------------------
+//  field_sync_changed
+//-------------------------------------------------
+
+void gime_device::field_sync_changed(bool line)
+{
+	super::field_sync_changed(line);
+
+	// The 1987 GIME latches the start address four lines after field sync
+	// falls, in every mode.  Luc Dion measured this, and his GIMETORT shows a
+	// different page on each GIME because of it.
+	if (GIME_TYPE_1987 && !line)
+		m_start_address_timer->adjust(clocks_to_attotime(4 * 228 * 4 * 2));
+}
+
+
+
+//-------------------------------------------------
+//  take_start_address
+//-------------------------------------------------
+
+TIMER_CALLBACK_MEMBER(gime_device::take_start_address)
+{
+	m_video_position = get_video_base();
+	m_scanline_pitch = 0;
+	m_row_advance_pending = false;
 }
 
 
@@ -1358,7 +2117,10 @@ TIMER_CALLBACK_MEMBER(gime_device::horizontal_sync_changed)
 
 void gime_device::enter_bottom_border()
 {
-	m_vertical_border_timer->adjust(field_sync_delay());
+	m_vertical_border_timer->adjust(field_sync_delay(), 1);
+
+	// the row address stays put until the next picture
+	m_scanline_pitch = 0;
 }
 
 
@@ -1371,17 +2133,38 @@ attotime gime_device::field_sync_delay()
 	// Field sync and VBORD share a horizontal timing point on GIME.
 	// VBORD occurs near the left border, after HS rises, rather than at
 	// the scanline boundary.  The 1986 GIME offset from HS falling is
-	// 161/225 pixel clocks in 40/32-column modes (two more at high resolution).
+	// 161/225 pixel clocks in 40/32-column modes; the 1987 GIME's is 137 in
+	// both.  Both are two more at high resolution.
 	const bool wide = !m_legacy_video && (m_gime_registers[0x09] & 0x04);
 	const bool high_resolution = !m_legacy_video && (m_gime_registers[0x09] & 0x10);
-	const int pixel_clocks = (wide ? 161 : 225) + (high_resolution ? 2 : 0);
-	return clocks_to_attotime(pixel_clocks * 2 - 16 * 8);
+	const int pixel_clocks = (GIME_TYPE_1987 ? 137 : wide ? 161 : 225) + (high_resolution ? 2 : 0);
+	return clocks_to_attotime((pixel_clocks - GIME_HSYNC_LOW_PIXEL_CLOCKS) * 2);
 }
+
+
+
+//-------------------------------------------------
+//  horizontal_sync_off_time - the PIA sees HS
+//  fall this long after the scanline boundary
+//  that precedes it
+//-------------------------------------------------
+
+attotime gime_device::horizontal_sync_off_time()
+{
+	return clocks_to_attotime((228 * 4 - GIME_HSYNC_LOW_PIXEL_CLOCKS + GIME_HSYNC_DELAY_PIXEL_CLOCKS) * 2 + edge_delay(m_gime_registers[0x08], m_gime_registers[0x09]));
+}
+
 
 TIMER_CALLBACK_MEMBER(gime_device::vertical_border_interrupt)
 {
-	set_interrupt_value(INTERRUPT_VBORD, true);
-	set_interrupt_value(INTERRUPT_VBORD, false);
+	// The 1986 GIME latches the start address as the top border ends, not at
+	// the start of the frame.  Luc Dion's GIMETST1 points $FF9D at other
+	// memory through vertical blanking and most of the top border and restores
+	// it a few lines before the picture.
+	if (!GIME_TYPE_1987 && !param)
+		m_video_position = get_video_base();
+
+	set_interrupt_value(INTERRUPT_VBORD, param != 0);
 }
 
 
@@ -1417,9 +2200,10 @@ void gime_device::update_border(uint16_t physical_scanline, int32_t start_clock,
 		/* get the border value from $FF9A */
 		border = m_gime_registers[0x0a] & 0x3f;
 	}
-	const int active_clock = m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK;
-	const int first_pixel = std::clamp((start_clock - active_clock) * 4 + NARROW_BORDER, 0, SCREEN_WIDTH);
-	const int last_pixel = std::clamp((end_clock - active_clock) * 4 + NARROW_BORDER, 0, SCREEN_WIDTH);
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK;
+	const int left_pixel = NARROW_BORDER + (m_legacy_video ? 0 : GIME_COLOR_CHANGE_DELAY);
+	const int first_pixel = std::clamp((start_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
+	const int last_pixel = std::clamp((end_clock - active_clock) * 4 + left_pixel, 0, SCREEN_WIDTH);
 	for (int x = first_pixel; x < last_pixel; x++)
 	{
 		update_value(&m_scanlines[physical_scanline].m_border[x], border);
@@ -1441,6 +2225,8 @@ void gime_device::record_border_scanline(uint16_t physical_scanline)
 
 void gime_device::record_partial_border_scanline(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock)
 {
+	physical_scanline = std::min<uint16_t>(physical_scanline, std::size(m_scanlines) - 1);
+	m_scanlines_recorded = std::max<uint16_t>(m_scanlines_recorded, physical_scanline + 1);
 	update_border(physical_scanline, start_clock, end_clock);
 	update_value(&m_scanlines[physical_scanline].m_line_in_row, uint8_t(~0));
 }
@@ -1512,6 +2298,206 @@ inline uint16_t gime_device::get_lines_per_row()
 
 
 //-------------------------------------------------
+//  native_row_pitch - bytes per row in the native
+//  video mode, without the virtual screen
+//-------------------------------------------------
+
+uint32_t gime_device::native_row_pitch(uint8_t ff99) const
+{
+	const uint32_t scale = (ff99 & 0x04) ? 5 : 4;
+	if (m_gime_registers[0x08] & 0x80)
+		return ((ff99 & 0x1c) == 0x04) ? 16 : (4 << ((ff99 >> 3) & 0x03)) * scale;
+	return ((ff99 & 0x10) ? 16 : 8) * scale * ((ff99 & 0x01) ? 2 : 1);
+}
+
+
+
+//-------------------------------------------------
+//  dot_delay - wider dots come out later, and so
+//  does HS.  This is in screen pixels, from when it
+//  happens with dots of two pixels.
+//-------------------------------------------------
+
+int gime_device::dot_delay(uint8_t ff98, uint8_t ff99)
+{
+	int dot_shift;
+	if (ff98 & 0x80)
+	{
+		const int row_size = BIT(ff99, 3, 2), depth = BIT(ff99, 0, 2);
+		// asking for more than 640 dots gives the widest ones, and color depth
+		// 3 counts as 2
+		dot_shift = (row_size == 3 && depth == 0) ? 3 : std::min(2 - row_size + std::min<int>(depth, 2), 3);
+	}
+	else
+		dot_shift = 1 - BIT(ff99, 4);
+	return (2 << dot_shift) - 4;
+}
+
+
+
+//-------------------------------------------------
+//  edge_delay - how much later the CPU sees HBORD
+//  and HS falling because of the width of the dots,
+//  in master clocks
+//-------------------------------------------------
+
+int gime_device::edge_delay(uint8_t ff98, uint8_t ff99) const
+{
+	return m_legacy_video ? 0 : dot_delay(ff98, ff99) * 2;
+}
+
+
+
+//-------------------------------------------------
+//  row_requests - which bits of the row address
+//  change to get to the next row
+//
+//  Each GIME adds one kind of row wrongly, at the
+//  addresses where it would carry into bit 8.  This
+//  and the functions below follow Luc Dion's GIME
+//  Twins and the gime-die project (see CREDITS).
+//-------------------------------------------------
+
+uint32_t gime_device::row_requests(uint8_t ff99) const
+{
+	if (m_gime_registers[0x0f] & 0x80)
+		return 0x100;
+
+	const uint32_t pitch = native_row_pitch(ff99);
+	uint32_t requests = (m_video_position ^ (m_video_position + pitch)) & 0x1f8;
+	if (pitch == (GIME_TYPE_1987 ? 32 : 40) && (m_video_position & 0xf8) == 0xd8)
+		requests ^= 0x100;
+	return requests;
+}
+
+
+
+//-------------------------------------------------
+//  toggle_row_address - bits 9 and up count when
+//  bit 8 falls
+//-------------------------------------------------
+
+void gime_device::toggle_row_address(uint32_t bits)
+{
+	const bool carry = m_video_position & bits & 0x100;
+	m_video_position = ((m_video_position ^ bits) + (carry ? 0x200 : 0)) & 0x7ffff;
+}
+
+
+
+//-------------------------------------------------
+//  settle_row_address - on the 1986 GIME, a bit of
+//  the row address changes when its request goes
+//  away.  That is normally all of them as the
+//  picture starts, but changing the row length can
+//  take one away early.  The address that results
+//  can then change the requests again.
+//-------------------------------------------------
+
+void gime_device::settle_row_address(uint32_t requests)
+{
+	const uint32_t bits = m_row_requests & ~requests;
+	m_row_requests = requests;
+	toggle_row_address(bits);
+}
+
+
+
+//-------------------------------------------------
+//  change_row_requests - a write has changed the
+//  length of the rows
+//-------------------------------------------------
+
+void gime_device::change_row_requests(uint8_t old_ff99)
+{
+	if (GIME_TYPE_1987 || m_legacy_video || m_row_step)
+		return;
+
+	const auto settle = [this] (uint8_t ff99)
+	{
+		for (int i = 0; i < 9; i++)
+		{
+			const uint32_t requests = row_requests(ff99);
+			const bool done = !(m_row_requests & ~requests);
+			settle_row_address(requests);
+			if (done)
+				break;
+		}
+	};
+
+	// Bit 2 of $FF99 acts before bits 3 and 4.  Going from 80 to 40 bytes
+	// passes through the shortest rows, and then through none.
+	const uint8_t new_ff99 = m_gime_registers[0x09];
+	settle((old_ff99 & ~0x04) | (new_ff99 & 0x04));
+	if ((old_ff99 & 0x18) == 0x10 && (new_ff99 & 0x18) == 0x08)
+	{
+		settle(new_ff99 & ~0x18);
+		settle_row_address(0);
+	}
+	settle(new_ff99);
+}
+
+
+
+//-------------------------------------------------
+//  at_end_of_row - the GIME ends a row when the
+//  four bit line counter has all bits of the
+//  height set, using the height in effect at the
+//  start of the line.  When the height gets
+//  smaller within a row, the counter can miss the
+//  end and run on, as ROWTEST shows on a real 1986
+//  GIME.  Height code 0 has no bits to match, so
+//  it always ends the row.
+//-------------------------------------------------
+
+bool gime_device::at_end_of_row()
+{
+	const uint16_t lines_per_row = get_lines_per_row();
+	return (m_gime_registers[0x08] & 0x07) == 0x00 || (m_line_in_row & lines_per_row) == lines_per_row;
+}
+
+
+
+//-------------------------------------------------
+//  start_row - move to the next row if this one has
+//  ended.  The first scanline of the picture shows
+//  the first row, whatever the line counter is.
+//-------------------------------------------------
+
+void gime_device::start_row()
+{
+	const bool end_of_row = at_end_of_row();
+	if (GIME_TYPE_1987)
+	{
+		if (m_row_advance_pending && end_of_row)
+			toggle_row_address(row_requests(m_gime_registers[0x09]));
+	}
+	else
+	{
+		if (!m_row_advance_pending)
+			m_row_requests = 0;
+		m_row_step = end_of_row;
+		settle_row_address(end_of_row ? 0 : row_requests(m_gime_registers[0x09]));
+	}
+	if (m_row_advance_pending && end_of_row)
+		m_line_in_row = 0;
+}
+
+
+
+//-------------------------------------------------
+//  legacy_row_scale - how many times as long bit 4
+//  of $FF99 makes a row in the legacy modes
+//-------------------------------------------------
+
+uint32_t gime_device::legacy_row_scale() const
+{
+	return (m_ff22_value & MODE_AG) ? 4 : 2;
+}
+
+
+
+//-------------------------------------------------
 //  record_scanline_res
 //-------------------------------------------------
 
@@ -1526,7 +2512,7 @@ inline uint32_t gime_device::record_scanline_res(int scanline, int32_t start_clo
 
 	// Wide modes add sixteen VDG clocks at each side of the active area.
 	const bool wide = !m_legacy_video && (m_scanlines[scanline].m_ff99_value & 0x04);
-	const int active_clock = (m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK) - (wide ? 16 : 0);
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int active_clocks = wide ? 160 : 128;
 	const int first_column = std::clamp((start_clock - active_clock) * xres / active_clocks, 0, int(xres));
 	const int last_column = std::clamp((end_clock - active_clock) * xres / active_clocks, 0, int(xres));
@@ -1545,7 +2531,6 @@ inline uint32_t gime_device::record_scanline_res(int scanline, int32_t start_clo
 		if (record_mode)
 			update_value(&m_scanlines[scanline].m_mode[column], mode);
 		update_value(&m_scanlines[scanline].m_data[column], data);
-		update_value(&m_scanlines[scanline].m_palette[column], m_palette_rotated_position);
 	}
 
 	return offset;
@@ -1626,41 +2611,66 @@ void gime_device::record_full_body_scanline(uint16_t physical_scanline, uint16_t
 
 void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock)
 {
+	physical_scanline = std::min<uint16_t>(physical_scanline, std::size(m_scanlines) - 1);
+	m_scanlines_recorded = std::max<uint16_t>(m_scanlines_recorded, physical_scanline + 1);
+	if (end_clock >= 228)
+		record_palette(physical_scanline);
+	advance_picture(GIME_FIRST_POSITION + end_clock * 4);
+
 	// Native fetch and decode formats are stored per scanline.  Keep later
 	// partial captures in that same format rather than reinterpreting bytes
 	// already fetched before a trailing graphics/text or resolution change.
 	const uint8_t ff98 = m_horizontal_offset_latched ? m_scanlines[physical_scanline].m_ff98_value : m_gime_registers[0x08];
 	const uint8_t ff99 = m_horizontal_offset_latched ? m_scanlines[physical_scanline].m_ff99_value : m_gime_registers[0x09];
 	const bool wide = !m_legacy_video && (ff99 & 0x04);
-	const int active_clock = (m_legacy_video ? GIME_LEGACY_ACTIVE_VIDEO_CLOCK : GIME_NATIVE_ACTIVE_VIDEO_CLOCK) - (wide ? 16 : 0);
+	const int active_clock = GIME_ACTIVE_VIDEO_CLOCK - (wide ? 16 : 0);
 	const int active_end_clock = active_clock + (wide ? 160 : 128);
 	// A blanking-only flush must not replace the completed line's mode,
 	// height or pitch with the settings intended for the following line.
 	if (end_clock <= active_clock || start_clock >= active_end_clock)
 	{
+		// The GIME takes the horizontal offset shortly before active video
+		if (!m_horizontal_offset_taken && end_clock > active_clock - GIME_HORIZONTAL_OFFSET_LEAD_CLOCKS)
+		{
+			m_horizontal_offset = m_gime_registers[0x0f];
+			m_horizontal_offset_taken = true;
+		}
 		update_border(physical_scanline, start_clock, end_clock);
+		if (end_clock >= 228 && picture_changed(physical_scanline))
+			record_changed_picture(physical_scanline);
 		return;
 	}
 
-	// Latch the horizontal offset at active-video start for all partial captures.
+	// Keep the same horizontal offset for all partial captures.
 	const bool first_capture = !m_horizontal_offset_latched;
 	if (first_capture)
 	{
-		m_horizontal_offset = m_gime_registers[0x0f];
+		if (!m_horizontal_offset_taken)
+			m_horizontal_offset = m_gime_registers[0x0f];
+		m_horizontal_offset_taken = true;
 		m_horizontal_offset_latched = true;
+		update_value(&m_scanlines[physical_scanline].m_resolution_changed, uint8_t(0));
 	}
 
-	// Advance once per scanline when either row height expires.
-	// Infinite-height mode suppresses advancement.
-	if (m_row_advance_pending)
+	// Advance once per scanline when the row height expires.
+	// Infinite-height mode suppresses advancement.  Native modes do this in
+	// start_row.
+	if (m_legacy_video && m_row_advance_pending)
 	{
-		const uint16_t lines_per_row = get_lines_per_row();
-		if (++m_line_in_row >= std::min(m_scanline_lines_per_row, lines_per_row) && lines_per_row != 0xffff)
+		m_line_in_row = (m_line_in_row + 1) & 0x0f;
+		if (m_line_in_row >= std::min(m_scanline_lines_per_row, get_lines_per_row()))
 		{
 			m_line_in_row = 0;
-			m_video_position += m_scanline_pitch;
+			// bit 4 of $FF99 counts as it is now, not as it was for the row
+			m_video_position += m_scanline_pitch * (BIT(ff99, 4) ? legacy_row_scale() : 1);
 		}
 		m_row_advance_pending = false;
+	}
+	if (first_capture)
+	{
+		if (m_picture_open)
+			m_scanline_position = m_video_position;
+		m_recorded_from_start = start_clock <= active_clock;
 	}
 
 	/* update the border first */
@@ -1669,15 +2679,14 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 	/* set the line in row */
 	update_value(&m_scanlines[physical_scanline].m_line_in_row, m_line_in_row);
 
-	/* we're using this palette rotation */
-	m_palette_rotated_position_used = true;
-
 	uint32_t pitch = 0;
 	if (m_legacy_video)
 	{
 		/* legacy video */
 		update_value(&m_scanlines[physical_scanline].m_ff22_value, m_ff22_value);
+		update_value(&m_scanlines[physical_scanline].m_ff99_value, ff99);
 
+		const bool narrow = BIT(ff99, 4);
 		switch(m_ff22_value & (MODE_AG|MODE_GM2|MODE_GM1|MODE_GM0))
 		{
 			case MODE_AG:
@@ -1688,7 +2697,11 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			case MODE_AG|MODE_GM2:
 			case MODE_AG|MODE_GM2|MODE_GM1:
 			case MODE_AG|MODE_GM2|MODE_GM1|MODE_GM0:
-				if (m_sam_state & SAM_STATE_V0)
+				if (narrow && (m_sam_state & SAM_STATE_V0))
+					pitch = record_scanline_res<64, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else if (narrow)
+					pitch = record_scanline_res<128, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else if (m_sam_state & SAM_STATE_V0)
 					pitch = record_scanline_res<16, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
 				else
 					pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
@@ -1703,13 +2716,18 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 			case MODE_GM2|MODE_GM0:
 			case MODE_GM2|MODE_GM1:
 			case MODE_GM2|MODE_GM1|MODE_GM0:
-				pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				if (narrow)
+					pitch = record_scanline_res<64, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
+				else
+					pitch = record_scanline_res<32, &gime_device::get_data_mc6847, true>(physical_scanline, start_clock, end_clock);
 				break;
 
 			default:
 				/* should not get here */
 				fatalerror("Should not get here\n");
 		}
+		if (narrow)
+			pitch /= legacy_row_scale();
 	}
 	else
 	{
@@ -1734,6 +2752,10 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 				default:
 					fatalerror("Should not get here\n");
 			}
+
+			// Luc Dion found that 20 byte rows start only 16 bytes apart
+			if ((ff99 & 0x1c) == 0x04)
+				pitch = 16;
 		}
 		else
 		{
@@ -1760,6 +2782,9 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 		}
 	}
 
+	if (end_clock >= 228 && picture_changed(physical_scanline))
+		record_changed_picture(physical_scanline);
+
 	/* sanity checks */
 	assert(pitch > 0);
 
@@ -1776,12 +2801,319 @@ void gime_device::record_body_scanline(uint16_t physical_scanline, uint16_t logi
 
 
 //-------------------------------------------------
+//  add_resolution_change - note a change made to
+//  the video mode or resolution registers
+//-------------------------------------------------
+
+void gime_device::add_resolution_change(int delay)
+{
+	if (m_legacy_video || m_resolution_change_count >= MAX_RESOLUTION_CHANGES)
+		return;
+
+	resolution_change &change = m_resolution_changes[m_resolution_change_count++];
+	change.m_position = scanline_position(delay);
+	change.m_ff98_value = m_gime_registers[0x08];
+	change.m_ff99_value = m_gime_registers[0x09];
+	change.m_video_position = m_video_position;
+}
+
+
+
+//-------------------------------------------------
+//  picture_changed - does this native scanline
+//  need its picture worked out pixel by pixel?
+//-------------------------------------------------
+
+bool gime_device::picture_changed(uint16_t physical_scanline) const
+{
+	if (m_legacy_video)
+		return false;
+
+	uint8_t ff98 = m_scanline_ff98, ff99 = m_scanline_ff99;
+	bool changed = false;
+	for (int i = 0; i < m_resolution_change_count; i++)
+	{
+		const resolution_change &change = m_resolution_changes[i];
+		const int x = change.m_position - GIME_PIXEL_POSITION;
+		if (((change.m_ff98_value ^ ff98) & 0x80) || ((change.m_ff99_value ^ ff99) & 0x1b))
+			changed = changed || (x >= m_picture_start && x < m_picture_end);
+		ff98 = change.m_ff98_value;
+		ff99 = change.m_ff99_value;
+	}
+
+	// the bytes already recorded are for this width
+	const int border = (m_scanlines[physical_scanline].m_ff99_value & 0x04) ? WIDE_BORDER : NARROW_BORDER;
+	return changed || m_picture_open || !m_recorded_from_start || m_picture_start != border || m_picture_end != SCREEN_WIDTH - border;
+}
+
+
+
+//-------------------------------------------------
+//  record_changed_picture - work out the pixels
+//  of a native scanline whose mode or resolution
+//  changed within the picture, or whose picture
+//  does not start and end where it should
+//
+//  The GIME reads two bytes every eight pixels (at
+//  640 across), and the resolution decides which
+//  of them it keeps, when it moves to the next two,
+//  when it starts to shift a byte out, and how
+//  long each dot lasts.  A change affects each of
+//  these from then on, so the picture near it can
+//  repeat, skip or mix data.  This timing follows
+//  Luc Dion's GIME Twins (see CREDITS above); it
+//  matches real 1986 and 1987 GIMEs' captures of
+//  his GIMETORT, and of ROWTEST.
+//-------------------------------------------------
+
+void gime_device::record_changed_picture(uint16_t physical_scanline)
+{
+	scanline_record &scanline = m_scanlines[physical_scanline];
+
+	// Indexed by the bytes read per row:  16/20, 32/40, 64/80 and 128/160.
+	// Each pattern is for the number of the eight pixel cell.
+	struct cell_pattern { uint8_t m_mask, m_value; };
+	static constexpr cell_pattern keep_first[4]  = { { 7, 4 }, { 3, 0 }, { 1, 0 }, { 0, 0 } };
+	static constexpr cell_pattern keep_second[4] = { { 7, 1 }, { 3, 3 }, { 1, 0 }, { 0, 0 } };
+	static constexpr cell_pattern shift_load[4]  = { { 3, 1 }, { 1, 1 }, { 0, 0 }, { 0, 0 } };
+	const auto matches = [] (const cell_pattern &pattern, int cell) { return (cell & pattern.m_mask) == pattern.m_value; };
+
+	const uint32_t bank_512k = (m_gime_registers[0x0b] & 0x0f) * 0x80000;
+	const uint32_t base_offset = (m_horizontal_offset & 0x7f) * 2;
+
+	// use the graphics bytes already recorded where there are some
+	const bool wide = scanline.m_ff99_value & 0x04;
+	const bool normal_start = m_recorded_from_start && m_picture_start == (wide ? WIDE_BORDER : NARROW_BORDER);
+	const int recorded_bytes = (normal_start && (scanline.m_ff98_value & 0x80)) ? (4 << BIT(scanline.m_ff99_value, 3, 2)) * (wide ? 5 : 4) : 0;
+	uint32_t row_position = m_scanline_position;
+	const auto fetch = [&] (int offset) -> uint8_t
+	{
+		return (offset < recorded_bytes) ? scanline.m_data[offset] : *memory_pointer((row_position + ((base_offset + offset) & 0xff)) | bank_512k);
+	};
+
+	bool graphics = false, attributes = false;
+	int row_size = 0, load_rate = 0, depth = 0, dot_shift = 0, underline = -1;
+	uint8_t current_ff99 = 0;
+	const auto set_resolution = [&] (uint8_t ff98, uint8_t ff99)
+	{
+		current_ff99 = ff99;
+		graphics = ff98 & 0x80;
+		attributes = !graphics && (ff99 & 0x01);
+		if (graphics)
+		{
+			row_size = load_rate = BIT(ff99, 3, 2);
+			depth = BIT(ff99, 0, 2);
+			if (row_size == 3 && depth == 0)
+				depth = 1;
+			dot_shift = 2 - row_size + depth;
+		}
+		else
+		{
+			load_rate = 1 + BIT(ff99, 4);
+			row_size = load_rate + (attributes ? 1 : 0);
+			dot_shift = 1 - BIT(ff99, 4);
+			underline = underline_line(ff98);
+		}
+	};
+	set_resolution(m_scanline_ff98, m_scanline_ff99);
+
+	// The screen follows HS, so only a difference between the dots of the picture
+	// and those before it shows
+	const int hsync_delay = dot_delay(m_scanline_ff98, m_scanline_ff99);
+	int start_delay = hsync_delay, end_delay = hsync_delay;
+
+	// a byte loads into the shifter with its first dot in the lowest bits, so
+	// after a color depth change, what is left of it comes out in another order
+	const auto arrange = [&] (uint8_t data) -> uint8_t
+	{
+		switch (depth)
+		{
+			case 0:     return bitswap<8>(data, 0, 1, 2, 3, 4, 5, 6, 7);
+			case 1:     return bitswap<8>(data, 1, 0, 3, 2, 5, 4, 7, 6);
+			default:    return bitswap<8>(data, 3, 2, 1, 0, 7, 6, 5, 4);
+		}
+	};
+
+	// the GIME fetches the picture, and otherwise refreshes memory
+	const auto is_fetching = [] (int position)
+	{
+		return position >= 16 * 8 + (GIME_TYPE_1987 ? 8 : 4) && position < 109 * 8 + (GIME_TYPE_1987 ? 8 : 4);
+	};
+
+	const int refresh_line = scanline_count() + GIME_FIRST_SCANLINE;
+
+	uint8_t word = m_fetch_word;
+	bool advance = true;
+	uint8_t fetched[2] = { 0, 0 };
+	uint8_t held = 0;               // graphics, or the attributes of text
+	uint8_t held_character = 0;     // text, or the first byte of each two in the largest rows
+	uint8_t shifter = 0, text_shifter = 0, attribute = 0;
+	uint8_t next_color = 0, color = 0;
+
+	// move to the next two bytes when the clock for the row size rises
+	const auto clock_word = [&] (int size, int cell, int phase)
+	{
+		// outside the picture and side borders, this runs at its full rate
+		bool new_advance;
+		switch ((cell * 8 + phase >= GIME_FETCH_RATE_START && cell * 8 + phase < GIME_FETCH_RATE_END) ? size : 3)
+		{
+			case 0:     new_advance = BIT(cell, 2);     break;
+			case 1:     new_advance = !BIT(cell, 1);    break;
+			case 2:     new_advance = !BIT(cell, 0);    break;
+			default:    new_advance = phase < 4;        break;
+		}
+		if (new_advance && !advance)
+			word = (word + 1) & 0x7f;
+		advance = new_advance;
+	};
+
+	int change = 0;
+	picture_tracker tracker(m_picture_open);
+	for (int position = GIME_FIRST_POSITION; position < GIME_FIRST_POSITION + GIME_POSITIONS; position++)
+	{
+		const int cell = position / 8;
+		const int phase = position & 7;
+
+		while (change < m_resolution_change_count && m_resolution_changes[change].m_position <= position)
+		{
+			// The row size of text depends on two bits of $FF99.  When one
+			// clears as the other sets, both are clear for a moment, which
+			// selects the smaller sizes and can clock the address once more.
+			// ROWTEST shows this on real 1986 and 1987 GIMEs.
+			const resolution_change &next = m_resolution_changes[change++];
+			const bool was_graphics = graphics;
+			const uint8_t old_ff99 = current_ff99;
+			if (next.m_position >= GIME_PIXEL_POSITION + m_picture_start)
+				row_position = next.m_video_position;
+			set_resolution(next.m_ff98_value, next.m_ff99_value);
+			if (!was_graphics && !graphics && ((old_ff99 ^ current_ff99) & 0x11) == 0x11 && BIT(old_ff99, 4) != BIT(old_ff99, 0))
+			{
+				clock_word(0, cell, phase);
+				clock_word(1, cell, phase);
+			}
+		}
+		if (position - GIME_PIXEL_POSITION == m_picture_start)
+			start_delay = (2 << dot_shift) - 4;
+		if (position - GIME_PIXEL_POSITION == m_picture_end - 1)
+			end_delay = (2 << dot_shift) - 4;
+
+		// text with attributes takes the second byte in the cell after the first
+		if (phase == 0 && ((attributes && row_size == 2) ? BIT(cell, 0) : matches(keep_second[row_size], cell)))
+			((graphics || attributes) ? held : held_character) = fetched[1];
+
+		clock_word(row_size, cell, phase);
+
+		// each start of the picture goes back to the first two bytes
+		if (tracker.step(position, current_ff99 & 0x04))
+			word = 0;
+
+		if (phase == 6)
+		{
+			if (is_fetching(position - 2))
+			{
+				fetched[0] = fetch(word * 2);
+				fetched[1] = fetch(word * 2 + 1);
+			}
+			else
+			{
+				// A refresh takes some of the address from the count of scanlines,
+				// and what it reads shows at the left of an open side border.
+				// The 1987 GIME has not moved to the next row yet.
+				const uint32_t position_at_refresh = GIME_TYPE_1987 ? m_previous_scanline_position : m_scanline_position;
+				const uint32_t address = (position_at_refresh & ~0x18) + ((base_offset + word * 2) & 0xff);
+				const uint32_t refresh = (address & ~0x1e0) | (BIT(refresh_line, 1, 3) << 5) | (BIT(refresh_line, 0) << 8) | bank_512k;
+				fetched[0] = *memory_pointer(refresh);
+				fetched[1] = *memory_pointer(refresh | 1);
+			}
+			if (matches(keep_first[row_size], cell))
+				((graphics && row_size < 3) ? held : held_character) = fetched[0];
+		}
+
+		// one dot
+		const int dot_mask = (1 << dot_shift) - 1;
+		if ((position & dot_mask) == (3 & dot_mask))
+		{
+			color = next_color;
+			if (graphics)
+			{
+				// with both color resolution bits set, only palette 0 shows
+				const int bits = 1 << depth;
+				next_color = (depth == 3) ? 0 : (shifter & ((1 << bits) - 1));
+				shifter >>= bits;
+			}
+			else
+			{
+				const bool blinked = (attribute & 0x80) && m_is_blinking;
+				const bool underlined = attributes && (attribute & 0x40) && m_line_in_row == underline;
+				const bool lit = (BIT(text_shifter, 7) || underlined) && !(attributes && blinked);
+				if (attributes)
+					next_color = lit ? (8 | BIT(attribute, 3, 3)) : BIT(attribute, 0, 3);
+				else
+					next_color = lit ? 1 : 0;
+				shifter = 0;
+			}
+			text_shifter <<= 1;
+
+			const bool load = (phase == 3) && matches(shift_load[load_rate], cell);
+			if (load || (phase == 7 && graphics && row_size == 3))
+			{
+				shifter = arrange((graphics && row_size == 3 && phase == 3) ? held_character : held);
+				text_shifter = (m_line_in_row < 8) ? hires_font[held_character & 0x7f][m_line_in_row] : 0;
+				attribute = held;
+			}
+		}
+
+		const int x = position - GIME_PIXEL_POSITION - hsync_delay;
+		if (x >= 0 && x < SCREEN_WIDTH)
+			update_value(&scanline.m_pixels[x], color);
+	}
+	m_fetch_word = word;
+
+	const int picture_start = m_picture_open ? 0 : std::clamp(m_picture_start + start_delay - hsync_delay, 0, int(SCREEN_WIDTH));
+	const int picture_end = (m_picture_end == SCREEN_WIDTH) ? m_picture_end : std::clamp(m_picture_end + end_delay - hsync_delay, 0, int(SCREEN_WIDTH));
+	update_value(&scanline.m_picture_start, int16_t(picture_start));
+	update_value(&scanline.m_picture_end, int16_t(picture_end));
+	update_value(&scanline.m_resolution_changed, uint8_t(1));
+}
+
+
+
+//-------------------------------------------------
 //  record_partial_body_scanline
 //-------------------------------------------------
 
 void gime_device::record_partial_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline, int32_t start_clock, int32_t end_clock)
 {
 	record_body_scanline(physical_scanline, logical_scanline, start_clock, end_clock);
+}
+
+
+
+//-------------------------------------------------
+//  update_field_length - how many scanlines the
+//  50 Hz bit gives this field.  Turning it off
+//  late ends the field at the next count that
+//  has the bits of the last one at 60 Hz set.
+//-------------------------------------------------
+
+void gime_device::update_field_length()
+{
+	// the PAL machine always has its longer field, and once field sync has
+	// fallen the next field is the one to change
+	if (m_pal || scanline_count() >= field_sync_falling_edge_scanline())
+		return;
+
+	const int line = scanline_count() + GIME_FIELD_SYNC_LINES;
+	int lines = GIME_FIELD_LINES_50HZ;
+	if (!(m_gime_registers[0x08] & 0x08))
+	{
+		const int last = GIME_FIELD_LINES_60HZ - 2;
+		lines = std::max(GIME_FIELD_LINES_60HZ, line + 1);
+		while (((lines - 2) & last) != last)
+			lines++;
+	}
+	if (lines > line)
+		m_extra_scanlines = lines - GIME_FIELD_LINES_60HZ;
 }
 
 
@@ -1803,9 +3135,9 @@ void gime_device::update_geometry()
 			break;
 
 		case 0x20:
-			// 200 lines
+			// "200" lines, but Luc Dion measured 199 on 60 Hz GIMEs
 			top_border_scanlines = 23;
-			body_scanlines = 200;
+			body_scanlines = m_pal ? 200 : 199;
 			break;
 
 		case 0x40:
@@ -1825,6 +3157,15 @@ void gime_device::update_geometry()
 
 		default:
 			fatalerror("Should not get here\n");
+	}
+
+	// the picture is lower in the longer 50 Hz field, and "200" lines are 201
+	if (!m_pal && (m_gime_registers[8] & 0x08) && body_scanlines != uint16_t(~0))
+	{
+		const bool lines_200 = (m_gime_registers[9] & 0x60) == 0x20;
+		top_border_scanlines += lines_200 ? 25 : 27;
+		if (lines_200)
+			body_scanlines = 201;
 	}
 
 	// bit 3 of $FF99 controls "wideness"
@@ -1850,16 +3191,88 @@ uint32_t gime_device::emit_dummy_samples(const scanline_record *scanline, int sa
 }
 
 //-------------------------------------------------
+//  emit_narrow_mc6847_samples - legacy modes with
+//  bit 4 of $FF99 set
+//
+//  The GIME reads twice as many characters or four
+//  times as many graphics bytes for a row, and the
+//  dots get narrower to match.  PMODE 4's would be
+//  narrower than the GIME can make them, so they
+//  become the widest ones, and each shows the first
+//  bit of two bytes.  Captures of a real 1987 GIME
+//  show this in text, semigraphics and all PMODEs;
+//  Luc Dion found the same on both GIMEs for text,
+//  semigraphics and PMODE 4.
+//-------------------------------------------------
+
+uint32_t gime_device::emit_narrow_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, bool long_row, uint8_t mode, pixel_t *pixels, const pixel_t *palette)
+{
+	const uint8_t *data = &scanline->m_data[sample_start];
+	if (!(mode & MODE_AG))
+	{
+		if (!(mode & MODE_AS))
+			return super::emit_mc6847_samples<1>(mode, data, sample_count, pixels, palette, super::m_charrom_cb, sample_start, scanline->m_line_in_row);
+
+		// a semigraphics block only has room for its left half
+		for (int i = 0; i < sample_count; i++)
+		{
+			pixel_t block[16];
+			super::emit_mc6847_samples<2>(mode, &data[i], 1, block, palette, super::m_charrom_cb, sample_start + i, scanline->m_line_in_row);
+			std::copy_n(block, 8, &pixels[i * 8]);
+		}
+		return sample_count * 8;
+	}
+
+	if (mode & MODE_GM0)
+	{
+		// two colors
+		const pixel_t *const colors = &palette[(mode & MODE_CSS) ? 10 : 8];
+		if (!long_row)
+		{
+			super::emit_graphics<1, 1>(data, sample_count, pixels, 0, colors);
+			return sample_count * 8;
+		}
+
+		// The modes that show bits 6, 4, 2 and 0 twice should start with bit 6,
+		// but this has not been measured
+		const int bit = ((mode & (MODE_GM2|MODE_GM1)) == (MODE_GM2|MODE_GM1)) ? 7 : 6;
+		for (int i = 0; i < sample_count; i++)
+			std::fill_n(&pixels[i * 4], 4, colors[BIT(scanline->m_data[(sample_start + i) & ~1], bit)]);
+		return sample_count * 4;
+	}
+
+	// four colors
+	const pixel_t *const colors = &palette[(mode & MODE_CSS) ? 4 : 0];
+	if (long_row)
+	{
+		super::emit_graphics<2, 1>(data, sample_count, pixels, 0, colors);
+		return sample_count * 4;
+	}
+	if (!(mode & (MODE_GM2|MODE_GM1)))
+	{
+		super::emit_graphics<2, 2>(data, sample_count, pixels, 0, colors);
+		return sample_count * 8;
+	}
+
+	// the shifter advances one bit per color here, see emit_mc6847_samples
+	for (int i = 0; i < sample_count * 8; i++)
+		pixels[i] = colors[((data[i / 8] << (i & 7)) >> 6) & 3];
+	return sample_count * 8;
+}
+
+//-------------------------------------------------
 //  emit_mc6847_samples
 //-------------------------------------------------
 
-template<int xscale, bool overlapping_colors>
+template<int xscale, bool overlapping_colors, bool narrow>
 inline uint32_t gime_device::emit_mc6847_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
 {
 	const uint8_t mode = scanline->m_mode[sample_start];
 	const auto emit = [&](uint8_t css_mode, pixel_t *output)
 	{
 		const uint8_t *data = &scanline->m_data[sample_start];
+		if constexpr (narrow)
+			return emit_narrow_mc6847_samples(scanline, sample_start, sample_count, xscale == 1, css_mode, output, palette);
 		if constexpr (overlapping_colors)
 		{
 			// In 16-byte legacy four-color modes the shifter advances one bit
@@ -1932,8 +3345,46 @@ template<int xscale, int bits_per_pixel>
 inline uint32_t gime_device::emit_gime_graphics_samples(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
 {
 	const uint8_t *data = &scanline->m_data[sample_start];
-	mc6847_friend_device::emit_graphics<bits_per_pixel, xscale>(data, sample_count, pixels, 0, palette);
-	return sample_count * (8 / bits_per_pixel) * xscale;
+	const uint32_t pixel_count = sample_count * (8 / bits_per_pixel) * xscale;
+
+	// With both color resolution bits set, real GIMEs only show palette 0
+	if ((scanline->m_ff99_value & 0x03) == 0x03)
+		std::fill_n(pixels, pixel_count, palette[0]);
+	else
+		mc6847_friend_device::emit_graphics<bits_per_pixel, xscale>(data, sample_count, pixels, 0, palette);
+	return pixel_count;
+}
+
+
+
+//-------------------------------------------------
+//  underline_line - the line of a character that
+//  the underline attribute lights up
+//-------------------------------------------------
+
+int gime_device::underline_line(uint8_t ff98)
+{
+	/* to quote SockMaster:
+	*
+	* The underline attribute will light up the bottom scan line of the character
+	* if the lines are set to 8 or 9.  Not appear at all when less, or appear on
+	* the 2nd to bottom scan line if set higher than 9.  Further exception being
+	* the $x7 setting where the whole screen is filled with only one line of data
+	* - but it's glitched - the line repeats over and over again every 16 scan
+	* lines..  Nobody will use this mode, but that's what happens if you want to
+	* make things really authentic :)
+	*/
+	switch(ff98 & 0x07)
+	{
+		case 0x03:
+			return 7;
+		case 0x04:
+		case 0x05:
+			return 8;
+		case 0x06:
+			return 9;
+	}
+	return -1;
 }
 
 
@@ -1953,33 +3404,7 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 	uint8_t fg = (attribute == NO_ATTRIBUTE) ? 1 : ((attribute >> 3) & 0x07) + 0x08;
 
 	/* underline attribute */
-	int underline_line = -1;
-	if ((attribute != NO_ATTRIBUTE) && (attribute & 0x40))
-	{
-		/* to quote SockMaster:
-		*
-		* The underline attribute will light up the bottom scan line of the character
-		* if the lines are set to 8 or 9.  Not appear at all when less, or appear on
-		* the 2nd to bottom scan line if set higher than 9.  Further exception being
-		* the $x7 setting where the whole screen is filled with only one line of data
-		* - but it's glitched - the line repeats over and over again every 16 scan
-		* lines..  Nobody will use this mode, but that's what happens if you want to
-		* make things really authentic :)
-		*/
-		switch(scanline->m_ff98_value & 0x07)
-		{
-			case 0x03:
-				underline_line = 7;
-				break;
-			case 0x04:
-			case 0x05:
-				underline_line = 8;
-				break;
-			case 0x06:
-				underline_line = 9;
-				break;
-		}
-	}
+	const int underline = ((attribute != NO_ATTRIBUTE) && (attribute & 0x40)) ? underline_line(scanline->m_ff98_value) : -1;
 
 	for (int i = 0; i < sample_count; i++)
 	{
@@ -1987,13 +3412,29 @@ inline uint32_t gime_device::emit_gime_text_samples(const scanline_record *scanl
 		{
 			for (int k = 0; k < xscale; k++)
 			{
-				uint8_t font_byte = hires_font[data[i] & 0x7f][scanline->m_line_in_row];
-				bool bit = (scanline->m_line_in_row == underline_line) || ((font_byte >> (7 - j)) & 0x01);
+				uint8_t font_byte = scanline->m_line_in_row < 8 ? hires_font[data[i] & 0x7f][scanline->m_line_in_row] : 0;
+				bool bit = (scanline->m_line_in_row == underline) || ((font_byte >> (7 - j)) & 0x01);
 				pixels[(i * 8 + j) * xscale + k] = bit ? palette[fg] : palette[bg];
 			}
 		}
 	}
 	return sample_count * 8 * xscale;
+}
+
+
+
+//-------------------------------------------------
+//  emit_recorded_pixels - for scanlines whose
+//  resolution changed, in samples of eight pixels
+//-------------------------------------------------
+
+uint32_t gime_device::emit_recorded_pixels(const scanline_record *scanline, int sample_start, int sample_count, pixel_t *pixels, const pixel_t *palette, int pixel_start)
+{
+	const int first = scanline->m_picture_start + sample_start * 8;
+	const int count = std::clamp(scanline->m_picture_end - first, 0, sample_count * 8);
+	for (int i = 0; i < count; i++)
+		pixels[i] = palette[scanline->m_pixels[first + i]];
+	return sample_count * 8;
 }
 
 
@@ -2022,6 +3463,14 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 		right_border = SCREEN_WIDTH;
 	}
 
+	/* a resolution change can move the start and end of the picture */
+	const bool resolution_changed = !m_legacy_video && (sample_count > 0) && scanline->m_resolution_changed;
+	if (resolution_changed)
+	{
+		left_border = scanline->m_picture_start;
+		right_border = scanline->m_picture_end;
+	}
+
 	/* left border */
 	for (int x = min_x; x < left_border; x++)
 	{
@@ -2037,48 +3486,88 @@ inline void gime_device::render_scanline(const scanline_record *scanline, pixel_
 	/* offset the pixel counts depending on wide */
 	pixels += left_border;
 
-	const bool artifacting = m_legacy_video && (sample_count > 0) && m_artifacter.get_ntsc_artifacting();
+	// artifacts are worked out for dots of two pixels, which narrow dots do not fit
+	const bool narrow = m_legacy_video && (scanline->m_ff99_value & 0x10);
+	const bool artifacting = m_legacy_video && !narrow && (sample_count > 0) && m_artifacter.get_ntsc_artifacting();
 	uint8_t artifact_modes[256]{};
 	pixel_t artifact_colors[256][2]{};
 
-	/* body */
+	/* body - draw all of it for each palette used, and keep the part where that palette applies */
 	const pixel_t *resolved_palette = nullptr;
-	for (int x = 0, pixel_position = 0; x < sample_count; )
+	const palette_access *const accesses = scanline->m_palette_accesses;
+	const int access_count = scanline->m_palette_access_count;
+	const int body_width = right_border - left_border;
+	uint8_t colors[16];
+	std::copy_n(scanline->m_palette, 16, colors);
+	for (int first_pixel = 0, access = 0; first_pixel < body_width; )
 	{
-		/* determine how many bytes exist for which the mode is identical */
-		int x2 = x + 1;
-		while ((x2 < sample_count) && (scanline->m_mode[x] == scanline->m_mode[x2]) && (scanline->m_palette[x] == scanline->m_palette[x2]))
-			x2++;
+		/* apply the changes made so far */
+		for ( ; (access < access_count) && (accesses[access].m_change - left_border <= first_pixel); access++)
+			colors[accesses[access].m_index] = accesses[access].m_color;
 
-		/* resolve the palette */
-		resolved_palette = resolver->get_palette(scanline->m_palette[x]);
-
-		/* emit the samples, with a (hopefully) aggressively inlined function */
-		const uint32_t pixel_count = ((*this).*(emit_samples))(scanline, x, x2 - x, &pixels[pixel_position], resolved_palette, pixel_position);
-
-		if (artifacting)
+		/* find the next one */
+		int last_pixel = body_width;
+		for (int i = access; i < access_count; i++)
 		{
-			// GIME output has two pixels per legacy artifact sample.
-			const unsigned start = std::min<unsigned>(pixel_position / 2, 256);
-			const unsigned end = std::min<unsigned>((pixel_position + pixel_count) / 2, 256);
-			for (unsigned i = start; i < end; i++)
+			if (accesses[i].m_color != accesses[i].m_previous)
 			{
-				const uint8_t mode = (scanline->m_mode[x] & ~MODE_CSS) | scanline->m_css[i * 2];
-				artifact_modes[i] = mode;
-				artifact_colors[i][0] = resolved_palette[(mode & MODE_CSS) ? 10 : 8];
-				artifact_colors[i][1] = resolved_palette[(mode & MODE_CSS) ? 11 : 9];
+				last_pixel = std::min(body_width, accesses[i].m_change - left_border);
+				break;
 			}
 		}
-		pixel_position += pixel_count;
 
-		/* update x */
-		x = x2;
+		/* resolve the palette */
+		resolved_palette = resolver->get_palette(colors);
+
+		pixel_t buffer[SCREEN_WIDTH];
+		pixel_t *const output = (resolution_changed || last_pixel - first_pixel < body_width) ? buffer : pixels;
+		for (int x = 0, pixel_position = 0; x < sample_count; )
+		{
+			/* determine how many bytes exist for which the mode is identical */
+			int x2 = x + 1;
+			while ((x2 < sample_count) && (scanline->m_mode[x] == scanline->m_mode[x2]))
+				x2++;
+
+			/* emit the samples, with a (hopefully) aggressively inlined function */
+			const uint32_t pixel_count = ((*this).*(emit_samples))(scanline, x, x2 - x, &output[pixel_position], resolved_palette, pixel_position);
+
+			if (artifacting)
+			{
+				// GIME output has two pixels per legacy artifact sample.
+				const unsigned start = std::min<unsigned>(std::max(pixel_position, first_pixel) / 2, 256);
+				const unsigned end = std::min<unsigned>(std::min<int>(pixel_position + pixel_count, last_pixel) / 2, 256);
+				for (unsigned i = start; i < end; i++)
+				{
+					const uint8_t mode = (scanline->m_mode[x] & ~MODE_CSS) | scanline->m_css[i * 2];
+					artifact_modes[i] = mode;
+					artifact_colors[i][0] = resolved_palette[(mode & MODE_CSS) ? 10 : 8];
+					artifact_colors[i][1] = resolved_palette[(mode & MODE_CSS) ? 11 : 9];
+				}
+			}
+			pixel_position += pixel_count;
+
+			/* update x */
+			x = x2;
+		}
+
+		if (output == buffer)
+			std::copy(&buffer[first_pixel], &buffer[last_pixel], &pixels[first_pixel]);
+		first_pixel = last_pixel;
 	}
 
 	/* artifacting */
 	if (artifacting)
 	{
 		m_artifacter.process_artifacts<2>(pixels, scanline->m_mode[0], resolved_palette, artifact_modes, artifact_colors);
+	}
+
+	/* marks left by palette accesses */
+	for (int i = 0; i < access_count; i++)
+	{
+		const int start = std::max(accesses[i].m_start - left_border, 0);
+		const int end = std::min(accesses[i].m_end - left_border, body_width);
+		for (int x = start; x < end; x++)
+			pixels[x] = resolver->lookup((x < accesses[i].m_change - left_border) ? accesses[i].m_previous : accesses[i].m_color);
 	}
 }
 
@@ -2094,7 +3583,7 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 	int max_x = USE_HORIZONTAL_CLIP ? cliprect.right() : (SCREEN_WIDTH - 1);
 	int min_y = cliprect.top();
 	int max_y = cliprect.bottom();
-	palette_resolver resolver(*this, palette);
+	palette_resolver resolver(palette);
 
 	/* if the video didn't change, indicate as much */
 	if (!has_video_changed())
@@ -2110,6 +3599,14 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 		{
 			/* this is a border scanline */
 			render_scanline<0, &gime_device::emit_dummy_samples>(scanline, pixels, min_x, max_x, &resolver);
+		}
+		else if (m_legacy_video && (scanline->m_ff99_value & 0x10))
+		{
+			/* this is a legacy body scanline with narrow dots */
+			if ((scanline->m_ff22_value & MODE_AG) && !(m_sam_state & SAM_STATE_V0))
+				render_scanline<128, &gime_device::emit_mc6847_samples<1, false, true>>(scanline, pixels, min_x, max_x, &resolver);
+			else
+				render_scanline<64, &gime_device::emit_mc6847_samples<2, false, true>>(scanline, pixels, min_x, max_x, &resolver);
 		}
 		else if (m_legacy_video)
 		{
@@ -2148,6 +3645,11 @@ bool gime_device::update_screen(bitmap_rgb32 &bitmap, const rectangle &cliprect,
 					render_scanline<32, &gime_device::emit_mc6847_samples<2>>(scanline, pixels, min_x, max_x, &resolver);
 					break;
 			}
+		}
+		else if (scanline->m_resolution_changed)
+		{
+			/* GIME graphics or text, with changes within the scanline */
+			render_scanline<SCREEN_WIDTH / 8, &gime_device::emit_recorded_pixels>(scanline, pixels, min_x, max_x, &resolver);
 		}
 		else if (scanline->m_ff98_value & 0x80)
 		{
@@ -2290,12 +3792,12 @@ void gime_device::decode_gime_font_rom(const uint8_t *raw_rom, uint8_t dest[][12
 //  palette_resolver::palette_resolver
 //-------------------------------------------------
 
-inline gime_device::palette_resolver::palette_resolver(gime_device &gime, const pixel_t *palette)
-	: m_gime(gime)
-	, m_palette(palette)
+inline gime_device::palette_resolver::palette_resolver(const pixel_t *palette)
+	: m_palette(palette)
 {
 	memset(m_resolved_palette, 0, sizeof(m_resolved_palette));
-	m_current_resolved_palette = -1;
+	memset(m_resolved_colors, 0, sizeof(m_resolved_colors));
+	m_resolved = false;
 }
 
 
@@ -2304,13 +3806,14 @@ inline gime_device::palette_resolver::palette_resolver(gime_device &gime, const 
 //  palette_resolver::get_palette
 //-------------------------------------------------
 
-inline const gime_device::pixel_t *gime_device::palette_resolver::get_palette(uint16_t palette_rotation)
+inline const gime_device::pixel_t *gime_device::palette_resolver::get_palette(const uint8_t *colors)
 {
-	if (UNEXPECTED(m_current_resolved_palette != palette_rotation))
+	if (UNEXPECTED(!m_resolved || memcmp(m_resolved_colors, colors, sizeof(m_resolved_colors))))
 	{
 		for (int i = 0; i < 16; i++)
-			m_resolved_palette[i] = lookup(m_gime.m_palette_rotated[palette_rotation][i]);
-		m_current_resolved_palette = palette_rotation;
+			m_resolved_palette[i] = lookup(colors[i]);
+		memcpy(m_resolved_colors, colors, sizeof(m_resolved_colors));
+		m_resolved = true;
 	}
 	return m_resolved_palette;
 }

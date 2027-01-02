@@ -85,8 +85,11 @@
     detailed tmgtest_v1_3 test suite.  Although Stewart's tests were
     designed for Dragons, many apply to the NTSC CoCos, and in fact
     tuning to those tests improved emulation of coco_cart:drgnfire on
-    NTSC CoCos.  There are still many tests in tmgtest_v1_3 that
-    fail and may require work in other components.
+    NTSC CoCos.  With the 6809's interrupt latching emulated, all of
+    tmgtest_v1_3 passes on dragon32 (tests 1-10) and dragon64 (tests
+    1-9 and 11).  The PAL Dragons need mid-line mode changes to land
+    one CPU cycle later than coco_cart:drgnfire needs on a CoCo, so the
+    offset is set per machine (set_mode_change_offset).
 
 **********************************************************************/
 
@@ -208,6 +211,7 @@ mc6847_friend_device::mc6847_friend_device(const machine_config &mconfig, device
 	, m_character_map(is_mc6847t1)
 	, m_tpfs(tpfs)
 	, m_pal(pal)
+	, m_pal_padding_hsync_inhibit(true)
 	, m_lines_top_border(pal ? LINES_TOP_BORDER + LINES_PADDING_TOP_PAL : LINES_TOP_BORDER)
 	, m_lines_until_vblank((pal ? LINES_UNTIL_VBLANK_PAL : LINES_UNTIL_VBLANK_NTSC) + extra_bottom_border_scanlines)
 	, m_lines_until_retrace((pal ? LINES_UNTIL_RETRACE_PAL : LINES_UNTIL_RETRACE_NTSC) + extra_bottom_border_scanlines)
@@ -233,13 +237,14 @@ void mc6847_friend_device::device_start()
 	m_fsync_timer = timer_alloc(FUNC(mc6847_friend_device::change_field_sync), this);
 
 	m_hsync_on_timer->adjust(clocks_to_attotime(TIMER_HSYNC_ON_TIME * m_divider), 1, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
-	m_hsync_off_timer->adjust(clocks_to_attotime(TIMER_HSYNC_OFF_TIME * m_divider), 0, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
+	m_hsync_off_timer->adjust(horizontal_sync_off_time(), 0, clocks_to_attotime(CLOCKS_HSYNC_PERIOD * m_divider));
 
 	m_top_border_scanlines = 0;
 	m_body_scanlines = 0;
 	m_wide = false;
 	m_recording_scanline = false;
 	m_physical_scanline = 0;
+	m_display_scanline = 0;
 	m_logical_scanline = 0;
 	m_logical_scanline_zone = 0;
 	m_field_sync = false;
@@ -252,10 +257,12 @@ void mc6847_friend_device::device_start()
 	save_item(NAME(m_wide));
 	save_item(NAME(m_recording_scanline));
 	save_item(NAME(m_physical_scanline));
+	save_item(NAME(m_display_scanline));
 	save_item(NAME(m_logical_scanline));
 	save_item(NAME(m_logical_scanline_zone));
 	save_item(NAME(m_horizontal_sync));
 	save_item(NAME(m_field_sync));
+	save_item(NAME(m_extra_scanlines));
 	save_item(NAME(m_video_changed));
 	save_item(NAME(m_partial_scanline_clocks));
 
@@ -312,8 +319,8 @@ void mc6847_friend_device::update_field_sync_timer()
 {
 	// field sync is expected high from the line before vblanking starts (i.e., from last
 	// vertical retracing line) until but excluding m_field_sync_falling_edge_scanline
-	bool expected_field_sync = (m_physical_scanline < m_field_sync_falling_edge_scanline)
-		|| (m_physical_scanline >= m_lines_until_vblank - 1);
+	bool expected_field_sync = (m_physical_scanline < field_sync_falling_edge_scanline())
+		|| (m_physical_scanline >= m_lines_until_vblank + m_extra_scanlines - 1);
 
 	// do we need to adjust the timer?
 	if (expected_field_sync != m_field_sync)
@@ -335,6 +342,17 @@ void mc6847_friend_device::update_field_sync_timer()
 attotime mc6847_friend_device::field_sync_delay()
 {
 	return clocks_to_attotime(TIMER_FSYNC_TIME * m_divider);
+}
+
+
+//-------------------------------------------------
+//  horizontal_sync_off_time - time from start
+//  of a period to HS falling
+//-------------------------------------------------
+
+attotime mc6847_friend_device::horizontal_sync_off_time()
+{
+	return clocks_to_attotime(TIMER_HSYNC_OFF_TIME * m_divider);
 }
 
 
@@ -374,6 +392,9 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 	{
 		LOGMASKED(LOG_SCANLINE, "%s: change_horizontal_sync():  Recording scanline.  line=%d, (vpos,hpos)=(%d,%d), m_physical_scanline=%d\n", describe_context(), line ? 1 : 0, screen().vpos(), screen().hpos(), m_physical_scanline);
 
+		// the GIME can repeat or skip counts, see gime_device::end_scanline
+		const int count = end_scanline();
+
 		// first store the scanline
 		{
 			auto profile2 = g_profiler.start(PROFILER_USER2);
@@ -381,15 +402,15 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 			{
 			case SCANLINE_ZONE_TOP_BORDER:
 			case SCANLINE_ZONE_BOTTOM_BORDER:
-				record_partial_border_scanline(m_physical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
+				record_partial_border_scanline(m_display_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
 				break;
 
 			case SCANLINE_ZONE_BODY:
 				m_recording_scanline = true;
 				if (m_partial_scanline_clocks > 0)
-					record_partial_body_scanline(m_physical_scanline, m_logical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
+					record_partial_body_scanline(m_display_scanline, m_logical_scanline, m_partial_scanline_clocks, CLOCKS_HSYNC_PERIOD);
 				else
-					record_full_body_scanline(m_physical_scanline, m_logical_scanline);
+					record_full_body_scanline(m_display_scanline, m_logical_scanline);
 				m_recording_scanline = false;
 				break;
 
@@ -402,7 +423,7 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 		}
 
 		// advance to next scanline
-		next_scanline();
+		next_scanline(count);
 
 		// and update the field sync timer
 		update_field_sync_timer();
@@ -416,11 +437,9 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_horizontal_sync)
 		// log if apprpriate
 		LOGMASKED(LOG_HSYNC, "%s: change_horizontal_sync(): line=%d, (vpos,hpos)=(%d,%d), m_physical_scanline=%d\n", describe_context(), line ? 1 : 0, screen().vpos(), screen().hpos(), m_physical_scanline);
 
-		// invoke callback (to issue interrupt) if this isn't a PAL padding line
-		// TODO: Apparently HS is inhibited during PAL padding on Dragon 64, but
-		// not Dragon 32.  I do not know the behavior on other PAL 6847 machines.
-		// For now, inhibiting for all PAL machines
-		if (!is_pal_padding_line(m_physical_scanline))
+		// invoke callback (to issue interrupt) unless HS is inhibited during
+		// PAL padding (Dragon 64 inhibits it, Dragon 32 does not)
+		if (!is_pal_hsync_inhibited_line(m_physical_scanline))
 			m_write_hsync(line);
 
 		// call virtual function
@@ -459,11 +478,12 @@ TIMER_CALLBACK_MEMBER(mc6847_friend_device::change_field_sync)
 //  next_scanline
 //-------------------------------------------------
 
-inline void mc6847_friend_device::next_scanline()
+inline void mc6847_friend_device::next_scanline(int count)
 {
 	/* advance to next scanline */
-	m_physical_scanline++;
-	m_logical_scanline++;
+	m_physical_scanline += count;
+	m_logical_scanline += count;
+	m_display_scanline++;
 	m_partial_scanline_clocks = 0;
 
 	/* check for movement into the next "zone" */
@@ -471,17 +491,18 @@ inline void mc6847_friend_device::next_scanline()
 	{
 		/* new frame, starts at top border */
 		m_physical_scanline = 0;
+		m_display_scanline = 0;
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_TOP_BORDER;
 		new_frame();
 	}
-	else if ((m_logical_scanline_zone < SCANLINE_ZONE_VBLANK) && (m_physical_scanline >= m_lines_until_vblank))
+	else if ((m_logical_scanline_zone < SCANLINE_ZONE_VBLANK) && (m_physical_scanline >= m_lines_until_vblank + m_extra_scanlines))
 	{
 		/* we're now into vblank */
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_VBLANK;
 	}
-	else if ((m_logical_scanline_zone < SCANLINE_ZONE_RETRACE) && (m_physical_scanline >= m_lines_until_retrace))
+	else if ((m_logical_scanline_zone < SCANLINE_ZONE_RETRACE) && (m_physical_scanline >= m_lines_until_retrace + m_extra_scanlines))
 	{
 		/* we're now into retrace */
 		m_logical_scanline = 0;
@@ -492,6 +513,7 @@ inline void mc6847_friend_device::next_scanline()
 		/* we're now into the body */
 		m_logical_scanline = 0;
 		m_logical_scanline_zone = SCANLINE_ZONE_BODY;
+		enter_body();
 	}
 	else if ((m_logical_scanline_zone == SCANLINE_ZONE_BODY)
 		&& (m_physical_scanline >= uint32_t(m_top_border_scanlines) + m_body_scanlines))
@@ -541,12 +563,22 @@ inline bool mc6847_friend_device::is_bottom_pal_padding_line(int scanline) const
 
 
 //-------------------------------------------------
-//  is_pal_padding_line
+//  is_pal_hsync_inhibited_line
 //-------------------------------------------------
 
-inline bool mc6847_friend_device::is_pal_padding_line(int scanline) const
+inline bool mc6847_friend_device::is_pal_hsync_inhibited_line(int scanline) const
 {
-	return is_top_pal_padding_line(scanline) || is_bottom_pal_padding_line(scanline);
+	if (!m_pal || !m_pal_padding_hsync_inhibit)
+		return false;
+
+	// The top padding is really inserted straight after vertical retrace,
+	// before the 13 vblank lines; it is only drawn at the top of the frame.
+	// Stewart Orchard's tmgtest_v1_3 tests 11.4-11.6 measure 8 lines between
+	// the two HS gaps on a Dragon 64.  So HS is inhibited for the vblank lines
+	// and for the top padding lines that stand in for the rest of the gap.
+	return is_bottom_pal_padding_line(scanline)
+		|| scanline >= m_lines_until_vblank
+		|| scanline < LINES_PADDING_TOP_PAL - LINES_VBLANK;
 }
 
 
@@ -577,6 +609,15 @@ void mc6847_friend_device::field_sync_changed(bool line)
 {
 }
 
+
+
+//-------------------------------------------------
+//  enter_body
+//-------------------------------------------------
+
+void mc6847_friend_device::enter_body()
+{
+}
 
 
 //-------------------------------------------------
@@ -632,9 +673,9 @@ void mc6847_friend_device::video_flush()
 
 			m_recording_scanline = true;
 			if (m_logical_scanline_zone == SCANLINE_ZONE_BODY)
-				record_partial_body_scanline(m_physical_scanline, m_logical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
+				record_partial_body_scanline(m_display_scanline, m_logical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
 			else
-				record_partial_border_scanline(m_physical_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
+				record_partial_border_scanline(m_display_scanline, m_partial_scanline_clocks, new_partial_scanline_clocks);
 			m_recording_scanline = false;
 
 			m_partial_scanline_clocks = new_partial_scanline_clocks;
@@ -673,6 +714,7 @@ mc6847_base_device::mc6847_base_device(const machine_config &mconfig, device_typ
 	, m_input_cb(*this, 0)
 	, m_black_and_white(false)
 	, m_field_sync_extra_transitions(false)
+	, m_mode_change_offset(24)
 	, m_fixed_mode(0)
 	, m_fixed_mode_mask(0)
 {
@@ -975,15 +1017,11 @@ void mc6847_base_device::record_partial_body_scanline(uint16_t physical_scanline
 
 int32_t mc6847_base_device::scanline_position_from_clock(int32_t clocks_since_hsync)
 {
-	// Align active video to six slow CPU cycles (24 VDG clocks),
-	// calibrated against Dragon Fire's CPU-timed CSS changes.
-	const int CLOCKS_OFFSET_TO_FIRST_VISIBLE_PIXEL = 24;
-
 	// Dividing by 4 converts 128 clocks per horizontal active video
 	// into 32 bytes per horizontal active video.  The borders come
 	// along for the ride.  They are 58 clocks total (for L + R), and
 	// dividing by 4 gives 14.5 bytes
-	return (clocks_since_hsync - CLOCKS_OFFSET_TO_FIRST_VISIBLE_PIXEL) / 4;
+	return (clocks_since_hsync - m_mode_change_offset) / 4;
 }
 
 

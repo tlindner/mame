@@ -47,6 +47,7 @@ DEFINE_DEVICE_TYPE(PIA6821, pia6821_device, "pia6821", "6821 PIA")
 
 pia6821_device::pia6821_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
 	device_t(mconfig, PIA6821, tag, owner, clock),
+	m_cpu(*this, finder_base::DUMMY_TAG),
 	m_in_a_handler(*this, 0),
 	m_in_b_handler(*this, 0),
 	m_in_ca1_handler(*this, 1),
@@ -115,6 +116,10 @@ void pia6821_device::device_start()
 	save_item(NAME(m_irq_b1));
 	save_item(NAME(m_irq_b2));
 	save_item(NAME(m_irq_b_state));
+	save_item(NAME(m_irq_a1_time));
+	save_item(NAME(m_irq_a2_time));
+	save_item(NAME(m_irq_b1_time));
+	save_item(NAME(m_irq_b2_time));
 	save_item(NAME(m_in_a_pushed));
 	save_item(NAME(m_out_a_needs_pulled));
 	save_item(NAME(m_in_ca1_pushed));
@@ -385,6 +390,43 @@ void pia6821_device::set_out_cb2(int data)
 
 
 //-------------------------------------------------
+//  set_irq_flag - set a flag, and note when if a
+//  port read needs to know
+//-------------------------------------------------
+
+void pia6821_device::set_irq_flag(bool &flag, attotime &when)
+{
+	flag = true;
+	if (m_cpu)
+		when = machine().time();
+}
+
+
+//-------------------------------------------------
+//  clear_irq_flag - clear a flag for a port read
+//
+//  A read doesn't clear a flag set too shortly
+//  before E rises for the read, or during it, so
+//  such a transition is never lost.  Luc Dion's
+//  GIMESCAN shows this with field sync on a CoCo 3:
+//  a transition about 210 ns before E rises keeps
+//  its flag, but one 490 ns before is cleared.
+//-------------------------------------------------
+
+void pia6821_device::clear_irq_flag(bool &flag, const attotime &when)
+{
+	if (flag && m_cpu)
+	{
+		// the read is at the end of the cycle, and E is high for half of it
+		const attotime setup = attotime::from_nsec(350);
+		if ((machine().time() - when) < (m_cpu->cycles_to_attotime(1) / 2 + setup))
+			return;
+	}
+	flag = false;
+}
+
+
+//-------------------------------------------------
 //  port_a_r
 //-------------------------------------------------
 
@@ -395,8 +437,8 @@ uint8_t pia6821_device::port_a_r()
 	if (!machine().side_effects_disabled())
 	{
 		// IRQ flags implicitly cleared by a read
-		m_irq_a1 = false;
-		m_irq_a2 = false;
+		clear_irq_flag(m_irq_a1, m_irq_a1_time);
+		clear_irq_flag(m_irq_a2, m_irq_a2_time);
 		update_interrupts();
 
 		// CA2 is configured as output and in read strobe mode
@@ -451,8 +493,8 @@ uint8_t pia6821_device::port_b_r()
 			set_out_cb2(true);
 
 		// IRQ flags implicitly cleared by a read
-		m_irq_b1 = false;
-		m_irq_b2 = false;
+		clear_irq_flag(m_irq_b1, m_irq_b1_time);
+		clear_irq_flag(m_irq_b2, m_irq_b2_time);
 		update_interrupts();
 
 		LOG("PIA port B read = %02X\n", ret);
@@ -907,7 +949,7 @@ void pia6821_device::ca1_w(int state)
 		LOGCA1("CA1 triggering\n");
 
 		// mark the IRQ
-		m_irq_a1 = true;
+		set_irq_flag(m_irq_a1, m_irq_a1_time);
 
 		// update externals
 		update_interrupts();
@@ -937,7 +979,7 @@ void pia6821_device::ca2_w(int state)
 		LOG("CA2 triggering\n");
 
 		// mark the IRQ
-		m_irq_a2 = true;
+		set_irq_flag(m_irq_a2, m_irq_a2_time);
 
 		// update externals
 		update_interrupts();
@@ -1032,7 +1074,7 @@ void pia6821_device::cb1_w(int state)
 		LOGCB1("CB1 triggering\n");
 
 		// mark the IRQ
-		m_irq_b1 = true;
+		set_irq_flag(m_irq_b1, m_irq_b1_time);
 
 		// update externals
 		update_interrupts();
@@ -1065,7 +1107,7 @@ void pia6821_device::cb2_w(int state)
 		LOG("CB2 triggering\n");
 
 		// mark the IRQ
-		m_irq_b2 = true;
+		set_irq_flag(m_irq_b2, m_irq_b2_time);
 
 		// update externals
 		update_interrupts();

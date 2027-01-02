@@ -56,6 +56,7 @@
 #include "emu.h"
 #include "coco_multi.h"
 
+#include "coco_sdc.h"
 #include "cococart.h"
 
 #define SLOT1_TAG           "slot1"
@@ -118,6 +119,7 @@ namespace
 
 		virtual u8 *get_cart_base() override;
 		virtual u32 get_cart_size() override;
+		virtual bool cts_read_is_dynamic() override { return active_cts_slot().cts_read_is_dynamic(); }
 
 		virtual address_space &cartridge_space() override;
 		virtual void add_sound_route(device_sound_interface &sound_device, int output_index, double gain) override;
@@ -171,6 +173,7 @@ protected:
 static void coco_cart_slot1_3(device_slot_interface &device)
 {
 	coco_cart_add_basic_devices(device);
+	device.option_add("sdc", COCO_SDC);
 }
 
 static void coco_cart_slot4(device_slot_interface &device)
@@ -204,6 +207,7 @@ void coco_multipak_device::device_add_mconfig(machine_config &config)
 static void dragon_cart_slot1_3(device_slot_interface &device)
 {
 	dragon_cart_add_basic_devices(device);
+	device.option_add("sdc", DRAGON_SDC);
 }
 
 static void dragon_cart_slot4(device_slot_interface &device)

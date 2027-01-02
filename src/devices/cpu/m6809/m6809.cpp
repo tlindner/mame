@@ -112,6 +112,9 @@ March 2013 NPW:
 #include "m6809inl.h"
 #include "6x09dasm.h"
 
+#include <algorithm>
+#include <iterator>
+
 
 //**************************************************************************
 //  PARAMETERS
@@ -206,10 +209,18 @@ void m6809_base_device::device_start()
 	m_firq_line = false;
 	m_irq_line = false;
 	m_lds_encountered = false;
+	std::fill(std::begin(m_firq_change_cycle), std::end(m_firq_change_cycle), 0);
+	std::fill(std::begin(m_irq_change_cycle), std::end(m_irq_change_cycle), 0);
+	m_nmi_assert_cycle = 0;
+	m_interrupt_settling = false;
+	m_interrupt_settle_cycle = 0;
 
 	m_state = 0;
 	m_cond = false;
 	m_free_run = false;
+	m_alu16_result = 0;
+	m_full_opcode = 0;
+	m_prev_opcode = 0;
 
 	// setup regtable
 	save_item(NAME(m_pc.w));
@@ -228,6 +239,11 @@ void m6809_base_device::device_start()
 	save_item(NAME(m_nmi_line));
 	save_item(NAME(m_firq_line));
 	save_item(NAME(m_irq_line));
+	save_item(NAME(m_firq_change_cycle));
+	save_item(NAME(m_irq_change_cycle));
+	save_item(NAME(m_nmi_assert_cycle));
+	save_item(NAME(m_interrupt_settling));
+	save_item(NAME(m_interrupt_settle_cycle));
 	save_item(NAME(m_lds_encountered));
 	save_item(NAME(m_state));
 	save_item(NAME(m_ea.w));
@@ -235,6 +251,9 @@ void m6809_base_device::device_start()
 	save_item(NAME(m_reg));
 	save_item(NAME(m_cond));
 	save_item(NAME(m_free_run));
+	save_item(NAME(m_alu16_result));
+	save_item(NAME(m_full_opcode));
+	save_item(NAME(m_prev_opcode));
 
 	// set our instruction counter
 	set_icountptr(m_icount);
@@ -252,6 +271,14 @@ void m6809_base_device::device_reset()
 	m_nmi_asserted = false;
 	m_lds_encountered = false;
 	m_free_run = false;
+
+	// the cycle counter restarts from zero on reset, so the line change
+	// history is cleared; lines still asserted are seen immediately
+	std::fill(std::begin(m_firq_change_cycle), std::end(m_firq_change_cycle), 0);
+	std::fill(std::begin(m_irq_change_cycle), std::end(m_irq_change_cycle), 0);
+	m_nmi_assert_cycle = 0;
+	m_interrupt_settling = false;
+	m_interrupt_settle_cycle = 0;
 
 	m_dp = 0x00;        // reset direct page register
 
@@ -462,20 +489,106 @@ void m6809_base_device::execute_set_input(int inputnum, int state)
 	{
 		case INPUT_LINE_NMI:
 			// NMI is edge triggered
-			m_nmi_asserted = m_nmi_asserted || ((state != CLEAR_LINE) && !m_nmi_line && m_lds_encountered);
+			if (!m_nmi_asserted && (state != CLEAR_LINE) && !m_nmi_line && m_lds_encountered)
+			{
+				m_nmi_asserted = true;
+				m_nmi_assert_cycle = total_cycles();
+				interrupt_line_changed();
+			}
 			m_nmi_line = (state != CLEAR_LINE);
 			break;
 
 		case M6809_FIRQ_LINE:
 			// FIRQ is line triggered
-			m_firq_line = (state != CLEAR_LINE);
+			if (m_firq_line != (state != CLEAR_LINE))
+			{
+				m_firq_change_cycle[1] = m_firq_change_cycle[0];
+				m_firq_change_cycle[0] = total_cycles();
+				m_firq_line = (state != CLEAR_LINE);
+				interrupt_line_changed();
+			}
 			break;
 
 		case M6809_IRQ_LINE:
 			// IRQ is line triggered
-			m_irq_line = (state != CLEAR_LINE);
+			if (m_irq_line != (state != CLEAR_LINE))
+			{
+				m_irq_change_cycle[1] = m_irq_change_cycle[0];
+				m_irq_change_cycle[0] = total_cycles();
+				m_irq_line = (state != CLEAR_LINE);
+				interrupt_line_changed();
+			}
 			break;
 	}
+}
+
+
+//-------------------------------------------------
+//  interrupt_line_changed - note that an input
+//  changed and is not yet visible to the core
+//-------------------------------------------------
+
+void m6809_base_device::interrupt_line_changed()
+{
+	// get_pending_interrupt() looks back through the change history until
+	// the longest latency has passed the newest change
+	m_interrupt_settling = true;
+	m_interrupt_settle_cycle = total_cycles() + CWAI_INTERRUPT_LATENCY_CYCLES;
+}
+
+
+//-------------------------------------------------
+//  get_settling_interrupt - get_pending_interrupt
+//  while an input change may not be visible yet
+//-------------------------------------------------
+
+uint16_t m6809_base_device::get_settling_interrupt(uint64_t latency)
+{
+	// inputs are seen as they were `latency` cycles ago
+	bool nmi = m_nmi_asserted;
+	bool firq = m_firq_line;
+	bool irq = m_irq_line;
+	uint64_t const cycles = total_cycles();
+	if (cycles >= m_interrupt_settle_cycle)
+	{
+		m_interrupt_settling = false;
+	}
+	else
+	{
+		// changes alternate, so a line differed from its current level
+		// only between its two most recent changes
+		uint64_t const when = (cycles >= latency) ? (cycles - latency) : 0;
+		nmi = nmi && (when >= m_nmi_assert_cycle);
+		firq ^= (when >= m_firq_change_cycle[1]) && (when < m_firq_change_cycle[0]);
+		irq ^= (when >= m_irq_change_cycle[1]) && (when < m_irq_change_cycle[0]);
+	}
+
+	return interrupt_vector(nmi, firq, irq);
+}
+
+
+//-------------------------------------------------
+//  sync_wake_cycles - number of cycles SYNC still
+//  takes once an interrupt line is seen asserted
+//-------------------------------------------------
+
+int m6809_base_device::sync_wake_cycles() const
+{
+	// SYNC finishes four cycles after the earliest asserted interrupt line
+	// was seen, but no sooner than two cycles after the SYNC opcode read
+	// its dummy byte (or the opcode itself in HD6309 native mode).
+	uint64_t seen = ~uint64_t(0);
+	if (m_nmi_asserted)
+		seen = std::min(seen, m_nmi_assert_cycle);
+	if (m_firq_line)
+		seen = std::min(seen, m_firq_change_cycle[0]);
+	if (m_irq_line)
+		seen = std::min(seen, m_irq_change_cycle[0]);
+
+	uint64_t const cycles = total_cycles();
+	if (seen + 4 <= cycles + 2)
+		return 2;
+	return int(std::min<uint64_t>(seen + 4 - cycles, 4));
 }
 
 
@@ -575,6 +688,105 @@ void m6809_base_device::write_exgtfr_register(uint8_t reg, uint16_t value)
 void m6809_base_device::log_illegal()
 {
 	logerror("%s: illegal opcode at %04x\n", machine().describe_context(), (unsigned) m_pc.w);
+}
+
+
+//-------------------------------------------------
+//  set_storeimm_flags - N, Z and V for the
+//  undocumented store immediate opcodes. With a
+//  $10 or $11 prefix they are always N=1 Z=0 V=0.
+//  Without one they depend on the instruction
+//  executed just before. See:
+//  https://github.com/hoglet67/6809Decoder/wiki/Undocumented-6809-Behaviours#store-immediate
+//-------------------------------------------------
+
+void m6809_base_device::set_storeimm_flags()
+{
+	m_cc &= ~CC_NZV;
+	if (m_full_opcode > 0xff)
+	{
+		m_cc |= CC_N;
+		return;
+	}
+
+	// flags of value - 1, with V set if value was $80
+	auto const value_less_one = [this] (uint8_t value)
+	{
+		uint8_t const result = value - 1;
+		if (result & 0x80)
+			m_cc |= CC_N;
+		if (!result)
+			m_cc |= CC_Z;
+		if (value == 0x80)
+			m_cc |= CC_V;
+	};
+
+	switch (m_prev_opcode)
+	{
+	// CMPA, BITA
+	case 0x81: case 0x91: case 0xa1: case 0xb1:
+	case 0x85: case 0x95: case 0xa5: case 0xb5:
+		m_cc |= CC_Z;
+		break;
+
+	// LDA, LDD
+	case 0x86: case 0x96: case 0xa6: case 0xb6:
+	case 0xcc: case 0xdc: case 0xec: case 0xfc:
+		if (m_q.r.a & 0x80)
+			m_cc |= CC_N;
+		if (!m_q.r.a)
+			m_cc |= CC_Z;
+		break;
+
+	// SUBA, SBCA, ANDA, EORA, ADCA, ORA, ADDA
+	case 0x80: case 0x90: case 0xa0: case 0xb0:
+	case 0x82: case 0x92: case 0xa2: case 0xb2:
+	case 0x84: case 0x94: case 0xa4: case 0xb4:
+	case 0x88: case 0x98: case 0xa8: case 0xb8:
+	case 0x89: case 0x99: case 0xa9: case 0xb9:
+	case 0x8a: case 0x9a: case 0xaa: case 0xba:
+	case 0x8b: case 0x9b: case 0xab: case 0xbb:
+		if (m_q.r.a < 0x80)
+			m_cc |= CC_N;
+		if (m_q.r.a == 0xff)
+			m_cc |= CC_Z;
+		break;
+
+	// DAA, the inherent A ops except CLRA, SUBD, ADDD
+	case 0x19:
+	case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46:
+	case 0x47: case 0x48: case 0x49: case 0x4a: case 0x4b: case 0x4c: case 0x4d:
+	case 0x83: case 0x93: case 0xa3: case 0xb3:
+	case 0xc3: case 0xd3: case 0xe3: case 0xf3:
+		value_less_one(m_q.r.a);
+		break;
+
+	// SEX
+	case 0x1d:
+		value_less_one(m_q.r.b);
+		break;
+
+	// CMPX, CMPD, CMPY, CMPU, CMPS, XADDD, XADDU
+	case 0x8c: case 0x9c: case 0xac: case 0xbc:
+	case 0x1083: case 0x1093: case 0x10a3: case 0x10b3:
+	case 0x108c: case 0x109c: case 0x10ac: case 0x10bc:
+	case 0x10c3: case 0x10d3: case 0x10e3: case 0x10f3:
+	case 0x1183: case 0x1193: case 0x11a3: case 0x11b3:
+	case 0x118c: case 0x119c: case 0x11ac: case 0x11bc:
+	case 0x11c3: case 0x11d3: case 0x11e3: case 0x11f3:
+		value_less_one(m_alu16_result >> 8);
+		break;
+
+	// LEAX, LEAY, LEAS, LEAU
+	case 0x30: value_less_one(m_x.b.h | m_x.b.l); break;
+	case 0x31: value_less_one(m_y.b.h | m_y.b.l); break;
+	case 0x32: value_less_one(m_s.b.h | m_s.b.l); break;
+	case 0x33: value_less_one(m_u.b.h | m_u.b.l); break;
+
+	default:
+		m_cc |= CC_N;
+		break;
+	}
 }
 
 

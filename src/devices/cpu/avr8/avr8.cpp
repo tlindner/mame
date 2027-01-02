@@ -1159,6 +1159,7 @@ void avr8_device<NumTimers>::device_start()
 	save_item(NAME(m_timer_prescale_count));
 	save_item(NAME(m_ocr2_not_reached_yet));
 	save_item(NAME(m_ocr1));
+	save_item(NAME(m_timer1_down));
 
 	// ADC
 	save_item(NAME(m_adc_sample));
@@ -1269,6 +1270,7 @@ void avr8_device<NumTimers>::device_reset()
 	{
 		m_ocr1[reg] = 0;
 	}
+	m_timer1_down = false;
 
 	m_ocr2_not_reached_yet = true;
 }
@@ -2159,6 +2161,17 @@ inline void avr8_device<NumTimers>::timer1_tick()
 		}
 		break;
 
+	case WGM1_PWM_8_PC:
+	case WGM1_PWM_9_PC:
+	case WGM1_PWM_10_PC:
+	case WGM1_PWM_PFC_ICR:
+	case WGM1_PWM_PFC_OCR:
+	case WGM1_PWM_PC_ICR:
+	case WGM1_PWM_PC_OCR:
+		timer1_count = timer1_dual_slope_tick(TimerMode, timer1_count);
+		increment = 0;
+		break;
+
 	default:
 		LOGMASKED(LOG_TIMER1 | LOG_UNKNOWN, "%s: timer1_tick: Unknown waveform generation mode: %02x\n", machine().describe_context(), WGM1);
 		break;
@@ -2169,6 +2182,81 @@ inline void avr8_device<NumTimers>::timer1_tick()
 
 	m_r[TCNT1H] = timer1_count >> 8;
 	m_r[TCNT1L] = (uint8_t)timer1_count;
+}
+
+// Phase correct and phase and frequency correct PWM (WGM1 1-3 and 8-11):
+// the counter runs from BOTTOM up to TOP and back down, one step per tick,
+// and returns the next count.  On a compare match COM1x = 2 clears OC1x
+// while counting up and sets it while counting down, and COM1x = 3 does
+// the opposite; COM1A = 1 toggles OC1A only when OCR1A is TOP.  OCR1x
+// equal to BOTTOM or TOP holds the output constant.  The OCR1x double
+// buffering isn't modelled, so the two modes behave the same.
+template <int NumTimers>
+uint16_t avr8_device<NumTimers>::timer1_dual_slope_tick(int mode, uint16_t count)
+{
+	static const uint8_t s_ocf1[2] = { INTIDX_OCF1A, INTIDX_OCF1B };
+
+	uint16_t top;
+	switch (mode)
+	{
+	case WGM1_PWM_8_PC:     top = 0x00ff; break;
+	case WGM1_PWM_9_PC:     top = 0x01ff; break;
+	case WGM1_PWM_10_PC:    top = 0x03ff; break;
+	case WGM1_PWM_PFC_ICR:
+	case WGM1_PWM_PC_ICR:   top = ICR1; break;
+	default:                top = m_ocr1[AVR8_REG_A]; break;
+	}
+	bool const ocr1a_top = (mode == WGM1_PWM_PFC_OCR) || (mode == WGM1_PWM_PC_OCR);
+	bool const icr1_top = (mode == WGM1_PWM_PFC_ICR) || (mode == WGM1_PWM_PC_ICR);
+
+	uint8_t const old_portb = m_r[PORTB];
+	for (int reg = AVR8_REG_A; reg <= AVR8_REG_B; reg++)
+	{
+		uint8_t const pin = 2 << reg;   // OC1A is PB1, OC1B is PB2
+		uint8_t const com = (reg == AVR8_REG_A) ? TCCR1A_COM1A : TCCR1A_COM1B;
+		uint16_t const ocr = m_ocr1[reg];
+
+		if (com >= 2 && (ocr == 0 || ocr == top))
+		{
+			bool const high = (ocr == top) == (com == 2);
+			m_r[PORTB] = high ? (m_r[PORTB] | pin) : (m_r[PORTB] & ~pin);
+		}
+		else if (count == ocr)
+		{
+			if (com == 1 && reg == AVR8_REG_A && ocr1a_top)
+				m_r[PORTB] ^= pin;
+			else if (com >= 2)
+			{
+				bool const high = m_timer1_down == (com == 2);
+				m_r[PORTB] = high ? (m_r[PORTB] | pin) : (m_r[PORTB] & ~pin);
+			}
+		}
+
+		if (count == ocr)
+			set_interrupt(s_ocf1[reg]);
+	}
+	if (m_r[PORTB] != old_portb)
+		m_gpio_out_cb[GPIOB](m_r[PORTB] | ~m_r[DDRB]);
+
+	if (!m_timer1_down)
+	{
+		if (count >= top)
+		{
+			if (icr1_top)
+				set_interrupt(INTIDX_ICF1);
+			m_timer1_down = true;
+			return top ? (top - 1) : 0;
+		}
+		return count + 1;
+	}
+
+	if (count == 0)
+	{
+		set_interrupt(INTIDX_TOV1);
+		m_timer1_down = false;
+		return top ? 1 : 0;
+	}
+	return count - 1;
 }
 
 template <int NumTimers>

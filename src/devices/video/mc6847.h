@@ -62,6 +62,9 @@ public:
 	auto hsync_wr_callback() { return m_write_hsync.bind(); }
 	auto fsync_wr_callback() { return m_write_fsync.bind(); }
 
+	// PAL only: whether HS is suppressed while padding lines are inserted
+	void set_pal_padding_hsync_inhibit(bool inhibit) { m_pal_padding_hsync_inhibit = inhibit; }
+
 	template <typename... T> void set_get_char_rom(T &&... args) { m_charrom_cb.set(std::forward<T>(args)...); }
 
 protected:
@@ -293,7 +296,9 @@ protected:
 	virtual void new_frame();
 	virtual TIMER_CALLBACK_MEMBER(horizontal_sync_changed);
 	virtual void field_sync_changed(bool line);
+	virtual void enter_body();
 	virtual void enter_bottom_border();
+	virtual int end_scanline() { return 1; }
 	virtual void record_border_scanline(uint16_t physical_scanline);
 	virtual void record_partial_border_scanline(uint16_t physical_scanline, int32_t start_clock, int32_t end_clock) { record_border_scanline(physical_scanline); }
 	virtual void record_full_body_scanline(uint16_t physical_scanline, uint16_t logical_scanline) = 0;
@@ -323,6 +328,9 @@ protected:
 			update_field_sync_timer();
 		}
 	}
+
+	// forces the next screen update to redraw
+	void set_video_changed() { m_video_changed = true; }
 
 	// checks to see if the video has changed
 	ATTR_FORCE_INLINE bool has_video_changed()
@@ -447,14 +455,23 @@ protected:
 protected:
 	double m_tpfs;
 	bool m_pal;
+	bool m_pal_padding_hsync_inhibit;
 	const uint16_t m_lines_top_border;
 	const uint16_t m_lines_until_vblank;
 	const uint16_t m_lines_until_retrace;
+	uint16_t m_extra_scanlines = 0;     // that lengthen this field
 
 	bool is_top_pal_padding_line(int scanline) const;
 	bool is_bottom_pal_padding_line(int scanline) const;
-	bool is_pal_padding_line(int scanline) const;
+	bool is_pal_hsync_inhibited_line(int scanline) const;
 	virtual attotime field_sync_delay();
+	int field_sync_falling_edge_scanline() const { return m_field_sync_falling_edge_scanline + m_extra_scanlines; }
+	virtual attotime horizontal_sync_off_time();
+	void adjust_horizontal_sync_off(attotime duration) { m_hsync_off_timer->adjust(duration, 0); }
+	uint16_t scanline_count() const { return m_physical_scanline; }
+
+	// time of the most recent scanline boundary (HS rising)
+	attotime scanline_start_time() const { return m_hsync_on_timer->start(); }
 
 private:
 	enum scanline_zone
@@ -483,6 +500,7 @@ private:
 
 	// video state
 	uint16_t m_physical_scanline;
+	uint16_t m_display_scanline;
 	uint16_t m_logical_scanline;
 	uint16_t m_logical_scanline_zone;
 	bool m_horizontal_sync;
@@ -493,7 +511,7 @@ private:
 	virtual TIMER_CALLBACK_MEMBER(change_horizontal_sync);
 	TIMER_CALLBACK_MEMBER(change_field_sync);
 	void update_field_sync_timer();
-	void next_scanline();
+	void next_scanline(int count);
 	int32_t get_clocks_since_hsync();
 
 	// debugging
@@ -511,6 +529,11 @@ public:
 	void set_fixed_mode(uint8_t mode) { m_fixed_mode = mode; }
 	void set_black_and_white(bool bw) { m_black_and_white = bw; }
 	void set_field_sync_extra_transitions(bool enabled) { m_field_sync_extra_transitions = enabled; }
+
+	// VDG clocks from HS rising to the first byte a mid-line mode change
+	// affects.  This depends on how the CPU's timing relates to the VDG,
+	// so it's tuned per machine.
+	void set_mode_change_offset(int clocks) { m_mode_change_offset = clocks; }
 
 	/* updates the screen -- this will call begin_update(),
 	   followed by update_row() repeatedly and after all row
@@ -577,6 +600,7 @@ private:
 	/* if true, this is black and white */
 	bool m_black_and_white;
 	bool m_field_sync_extra_transitions;
+	int m_mode_change_offset;
 
 	// incidentals
 	uint8_t m_fixed_mode;

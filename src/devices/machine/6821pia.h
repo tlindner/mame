@@ -34,6 +34,10 @@ public:
 	// construction/destruction
 	pia6821_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 
+	// optional - the CPU that reads the PIA, whose cycles are its E clock.
+	// With this, reading a port doesn't clear a flag set too close to the read.
+	template <typename T> void set_cpu_tag(T &&tag) { m_cpu.set_tag(std::forward<T>(tag)); }
+
 	// TODO: REMOVE THESE
 	auto readpa_handler() { return m_in_a_handler.bind(); }
 	auto readpb_handler() { return m_in_b_handler.bind(); }
@@ -108,6 +112,8 @@ protected:
 private:
 
 	void update_interrupts();
+	void set_irq_flag(bool &flag, attotime &when);
+	void clear_irq_flag(bool &flag, const attotime &when);
 
 	uint8_t get_in_a_value();
 	uint8_t get_in_b_value();
@@ -153,6 +159,8 @@ private:
 	static bool c2_output(uint8_t c);
 	static bool c2_input(uint8_t c);
 
+	optional_device<cpu_device> m_cpu;
+
 	devcb_read8 m_in_a_handler;
 	devcb_read8 m_in_b_handler;
 	devcb_read_line m_in_ca1_handler;
@@ -189,6 +197,12 @@ private:
 	bool m_irq_b1;
 	bool m_irq_b2;
 	uint8_t m_irq_b_state;
+
+	// when the flags were last set
+	attotime m_irq_a1_time;
+	attotime m_irq_a2_time;
+	attotime m_irq_b1_time;
+	attotime m_irq_b2_time;
 
 	// variables that indicate if access a line externally -
 	// used to for logging purposes ONLY
