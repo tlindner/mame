@@ -1049,6 +1049,8 @@ endif
 ifeq ($(NEW_GIT_VERSION),)
 NEW_GIT_VERSION := unknown
 endif
+# Fork release: identify the builder in place of the git revision
+NEW_GIT_VERSION := tlindner
 
 GENIE := 3rdparty/genie/bin/$(GENIEOS)/genie$(EXE)
 
@@ -1540,7 +1542,7 @@ endif
 
 ifeq (posix,$(SHELLTYPE))
 $(GENDIR)/version.cpp: makefile $(GENDIR)/git_desc | $(GEN_FOLDERS)
-	@echo '#define BARE_BUILD_VERSION "0.289"' > $@
+	@echo '#define BARE_BUILD_VERSION "0.289.1"' > $@
 	@echo '#define BARE_VCS_REVISION "$(NEW_GIT_VERSION)"' >> $@
 	@echo 'extern const char bare_build_version[];' >> $@
 	@echo 'extern const char bare_vcs_revision[];' >> $@
@@ -1550,7 +1552,7 @@ $(GENDIR)/version.cpp: makefile $(GENDIR)/git_desc | $(GEN_FOLDERS)
 	@echo 'const char build_version[] = BARE_BUILD_VERSION " (" BARE_VCS_REVISION ")";' >> $@
 else
 $(GENDIR)/version.cpp: makefile $(GENDIR)/git_desc | $(GEN_FOLDERS)
-	@echo #define BARE_BUILD_VERSION "0.289" > $@
+	@echo #define BARE_BUILD_VERSION "0.289.1" > $@
 	@echo #define BARE_VCS_REVISION "$(NEW_GIT_VERSION)" >> $@
 	@echo extern const char bare_build_version[]; >> $@
 	@echo extern const char bare_vcs_revision[]; >> $@
